@@ -52,7 +52,6 @@ $IncludePaths = @(
     "quad_reconstruction",
     "cad_mesh_tool",
     "cad_reconstruction",
-    "babylon_export",
     "gn_library",
     "icons",
     "docs",

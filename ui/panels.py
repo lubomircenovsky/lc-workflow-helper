@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bpy
 from bpy.app.handlers import persistent
+from bl_ui.properties_grease_pencil_common import AnnotationDataPanel, AnnotationOnionSkin
 
 from ..constants import (
     ACTION_MAP,
@@ -18,7 +19,6 @@ from ..quad_reconstruction.panels import (
     LCW_UL_quad_analysis_results,
 )
 from ..cad_reconstruction.panels import LCW_PT_cad_reconstruction, draw_uv_preparation
-from ..babylon_export.panels import LCW_PT_babylon_export, LCW_UL_babylon_materials
 from ..operators.favorites import favorite_action_available
 from ..utils.substance_designer_baker import BAKER_DEFINITIONS, get_baker_export_source
 from ..utils.common import addon_preferences, is_favorite_action, scene_state, wm_state
@@ -569,6 +569,21 @@ class LCW_PT_scene_info(LCW_PT_base, bpy.types.Panel):
             axis_row.prop(context.scene.cursor, "location", index=axis_index, text=axis_name)
             operator = axis_row.operator("lcw.scene_cursor_copy_axis", text="", icon="COPYDOWN")
             operator.axis_index = axis_index
+
+
+# Blender's own Annotations panel (as in the View tab), reused so it behaves the same.
+class LCW_PT_annotations(LCW_PT_base, AnnotationDataPanel, bpy.types.Panel):
+    bl_idname = "LCW_PT_annotations"
+    lcw_icon_key = "annotations"
+    bl_label = "Annotations"
+    bl_parent_id = "LCW_PT_root"
+
+
+class LCW_PT_annotation_onion(AnnotationOnionSkin, bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_category = "LC Workflow"
+    bl_idname = "LCW_PT_annotation_onion"
+    bl_parent_id = "LCW_PT_annotations"
 
 
 class LCW_PT_favorites(LCW_PT_base, bpy.types.Panel):
@@ -1653,6 +1668,7 @@ SEPARATOR_CLASS_MAP = {
 
 PANEL_CLASS_MAP = {
     "scene_info": LCW_PT_scene_info,
+    "annotations": LCW_PT_annotations,
     "favorites": LCW_PT_favorites,
     "shape_keys": LCW_PT_shape_keys,
     "materials": LCW_PT_materials,
@@ -1665,15 +1681,15 @@ PANEL_CLASS_MAP = {
     "gn_library": LCW_PT_gn_library,
     "workflow_presets": LCW_PT_workflow_presets,
     "kalibra_tools": LCW_PT_kalibra_tools,
-    "babylon_export": LCW_PT_babylon_export,
 }
 
 
 CLASSES = (
     LCW_UL_quad_analysis_results,
-    LCW_UL_babylon_materials,
     LCW_PT_root,
     LCW_PT_scene_info,
+    LCW_PT_annotations,
+    LCW_PT_annotation_onion,
     LCW_PT_favorites,
     LCW_PT_shape_keys,
     LCW_PT_materials,
@@ -1686,6 +1702,5 @@ CLASSES = (
     LCW_PT_gn_library,
     LCW_PT_workflow_presets,
     LCW_PT_kalibra_tools,
-    LCW_PT_babylon_export,
     *SEPARATOR_CLASS_MAP.values(),
 )

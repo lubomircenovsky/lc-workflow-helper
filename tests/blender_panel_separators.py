@@ -68,7 +68,9 @@ def draw(panel_cls):
 
 
 # Normalization keeps known separators once and drops unknown keys.
-assert normalize_panel_order('favorites,separator_1,separator_1,separator_99,uv')[:3] == ('favorites', 'separator_1', 'uv')
+normalized = normalize_panel_order('favorites,separator_1,separator_1,separator_99,uv')
+assert normalized.count('separator_1') == 1 and 'separator_99' not in normalized, normalized
+assert normalized.index('favorites') < normalized.index('separator_1') < normalized.index('uv'), normalized
 assert normalize_panel_order(None) == PANEL_ORDER_DEFAULT
 assert normalize_panel_order(','.join(PANEL_ORDER_DEFAULT)) == PANEL_ORDER_DEFAULT
 # A removed default separator is not brought back by normalization.
