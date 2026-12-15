@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bpy
 
-from . import babylon_export, cad_reconstruction, icons, preferences, properties, quad_reconstruction
+from . import cad_reconstruction, icons, preferences, properties, quad_reconstruction
 from .operators import MODULES as OPERATOR_MODULES
 from .ui import MODULES as UI_MODULES
 
@@ -14,7 +14,6 @@ def _iter_non_ui_classes():
         yield from module.CLASSES
     yield from quad_reconstruction.non_ui_classes()
     yield from cad_reconstruction.non_ui_classes()
-    yield from babylon_export.non_ui_classes()
 
 
 def _iter_ui_classes():
@@ -60,7 +59,6 @@ def _safe_unregister_classes(classes) -> None:
 def _cleanup_partial_registration() -> None:
     _unregister_handlers()
     icons.unregister()
-    babylon_export.unregister_properties()
     quad_reconstruction.unregister_properties()
     cad_reconstruction.unregister_properties()
     properties.unregister_properties()
@@ -78,7 +76,6 @@ def register() -> None:
         properties.register_properties()
         quad_reconstruction.register_properties()
         cad_reconstruction.register_properties()
-        babylon_export.register_properties()
         icons.register()
         preferences.sync_icon_preference(bpy.context)
         _prepare_ui_register()
@@ -89,7 +86,6 @@ def register() -> None:
     except Exception:
         _unregister_handlers()
         icons.unregister()
-        babylon_export.unregister_properties()
         quad_reconstruction.unregister_properties()
         cad_reconstruction.unregister_properties()
         properties.unregister_properties()
@@ -100,7 +96,6 @@ def register() -> None:
 def unregister() -> None:
     _unregister_handlers()
     icons.unregister()
-    babylon_export.unregister_properties()
     quad_reconstruction.unregister_properties()
     cad_reconstruction.unregister_properties()
     properties.unregister_properties()

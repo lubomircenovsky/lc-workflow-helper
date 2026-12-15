@@ -99,7 +99,9 @@ try:
     bpy.ops.lcw.workflow_preset_add()
     bpy.ops.lcw.workflow_action_add()
 
-    skipped = {panels.LCW_PT_quad_reconstruction, panels.LCW_PT_cad_reconstruction, panels.LCW_PT_babylon_export}
+    # Annotations reuse Blender's own panel, which needs a real 3D View (space_data).
+    skipped = {panels.LCW_PT_quad_reconstruction, panels.LCW_PT_cad_reconstruction,
+               panels.LCW_PT_annotations, panels.LCW_PT_annotation_onion}
     for panel_cls in panels.CLASSES:
         if not issubclass(panel_cls, bpy.types.Panel) or panel_cls in skipped:
             continue

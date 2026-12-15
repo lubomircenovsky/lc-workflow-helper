@@ -277,6 +277,7 @@ SDB_EXPORT_SOURCE_ITEMS = (
 
 PANEL_LABELS = {
     "scene_info": "Scene Info",
+    "annotations": "Annotations",
     "favorites": "Favorites",
     "shape_keys": "Shape Keys",
     "materials": "Materials",
@@ -289,7 +290,6 @@ PANEL_LABELS = {
     "gn_library": "GN Library",
     "workflow_presets": "Workflow Presets",
     "kalibra_tools": "Kalibra Tools",
-    "babylon_export": "Babylon Bake & Export",
 }
 
 
@@ -302,6 +302,7 @@ PANEL_SEPARATOR_KEYS = tuple(f"separator_{index}" for index in range(1, MAX_PANE
 # grouped by named separators.
 PANEL_ORDER_DEFAULT = (
     "scene_info",
+    "annotations",
     "favorites",
     "separator_1",
     "mesh_utilities",
@@ -315,7 +316,6 @@ PANEL_ORDER_DEFAULT = (
     "cad_reconstruction",
     "separator_3",
     "kalibra_tools",
-    "babylon_export",
     "separator_4",
     "workflow_presets",
     "gn_library",
@@ -330,10 +330,10 @@ DEFAULT_SEPARATOR_TITLES = {
     "separator_4": "ETC",
 }
 
-# Until 2026-10 Kalibra and Babylon were nested under one "Project specific
+# Until 2026-10 Kalibra (and the removed Babylon tool) sat under one "Project specific
 # tools" category; saved orders still name it.
 _LEGACY_PROJECT_GROUP = "project_specific_tools"
-_PROJECT_TOOLS = ("kalibra_tools", "babylon_export")
+_PROJECT_TOOLS = ("kalibra_tools",)
 
 
 def is_panel_separator(key: str) -> bool:
@@ -354,11 +354,16 @@ def normalize_panel_order(raw_value: str | Iterable[str] | None) -> tuple[str, .
         for item in expanded:
             if (item in PANEL_LABELS or is_panel_separator(item)) and item not in filtered:
                 filtered.append(item)
-    # Categories missing from an older saved order are appended; separators
-    # are never re-added (the user may have removed them).
+    # A category missing from an older saved order goes right after the category
+    # that precedes it in the default layout (first if none is present);
+    # separators are never re-added (the user may have removed them).
+    previous = None
     for key in PANEL_ORDER_DEFAULT:
-        if key in PANEL_LABELS and key not in filtered:
-            filtered.append(key)
+        if key not in PANEL_LABELS:
+            continue
+        if key not in filtered:
+            filtered.insert(filtered.index(previous) + 1 if previous else 0, key)
+        previous = key
     return tuple(filtered)
 
 

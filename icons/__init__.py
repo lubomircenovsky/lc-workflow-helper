@@ -24,6 +24,7 @@ PNG_DIR = Path(__file__).resolve().parent / "png"
 # Built-in icon per LC Workflow category; keys follow constants.PANEL_LABELS.
 CATEGORY_ICONS = {
     "scene_info": "INFO",
+    "annotations": "OUTLINER_DATA_GP_LAYER",
     "favorites": "SOLO_ON",
     "shape_keys": "SHAPEKEY_DATA",
     "materials": "MATERIAL",
@@ -36,11 +37,10 @@ CATEGORY_ICONS = {
     "gn_library": "GEOMETRY_NODES",
     "workflow_presets": "PRESET",
     "kalibra_tools": "SHADING_BBOX",
-    "babylon_export": "EXPORT",
 }
 
 # PNG per category: monochrome glyphs, except a gold Favorites star.
-# Scene Info stays a native icon on purpose.
+# Scene Info and Annotations stay native icons on purpose.
 CATEGORY_PNGS = {
     "favorites": "category_favorites",
     "shape_keys": "category_shape_keys",
@@ -54,7 +54,6 @@ CATEGORY_PNGS = {
     "substance_designer_baker": "category_bakers",
     "workflow_presets": "category_presets",
     "kalibra_tools": "category_kalibra",
-    "babylon_export": "category_babylon",
 }
 
 # Result severity. Each status has its own shape, so meaning never rests on
