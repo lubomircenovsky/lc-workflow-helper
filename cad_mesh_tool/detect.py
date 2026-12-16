@@ -221,6 +221,24 @@ def refine_open_interval(vertices, feature, epsilon):
     )
 
 
+def _rectangular_walls(feature, vertices):
+    """Four corners of any rectangle are exactly cocircular, even on a U-shaped wall."""
+    if feature['segments_before'] != (4 if feature['full'] else 3):
+        return False
+    local = (np.asarray(vertices)[feature['vertices']] - feature['origin']) @ np.array(feature['frame']).T
+    rim = local[abs(local[:, 2] - feature['lo']) < 1e-6, :2]
+    if len(rim) != 4:
+        return False
+    xy = rim - rim.mean(0)
+    xy = xy[np.argsort(np.arctan2(xy[:, 1], xy[:, 0]))]
+    edges = np.roll(xy, -1, axis=0) - xy
+    lengths = np.linalg.norm(edges, axis=1)
+    if min(lengths) <= 1e-6:
+        return False
+    directions = edges / lengths[:, None]
+    return bool(np.max(abs(np.sum(directions * np.roll(directions, 1, axis=0), axis=1))) < 1e-4)
+
+
 def _discover(
     vertices, faces, epsilon=0.0004, hole_detail_factor=1.0, hole_epsilon=None, excluded=(), measured=False
 ):
@@ -295,7 +313,19 @@ def _discover(
             frame = basis(z)
             justified = False
             try:
-                for ring in loops([faces[f] for f in regions[i]]):
+                boundaries = loops([faces[f] for f in regions[i]])
+                # A flat plate with only rectangular openings has no curved
+                # facets to vote for the extrusion axis. A four-corner loop
+                # is a seed only. Classification still checks the wall fit.
+                if len(boundaries) > 1 and any(len(ring) == 4 for ring in boundaries):
+                    def area(ring):
+                        xy = (v[ring] @ frame.T)[:, :2]
+                        x, y = (xy - xy.mean(0)).T
+                        return abs(x @ np.roll(y, 1) - y @ np.roll(x, 1))
+
+                    outer = max(boundaries, key=area)
+                    justified = any(len(ring) == 4 for ring in boundaries if ring is not outer)
+                for ring in boundaries:
                     if len(ring) < 9:
                         continue
                     _, _, res = circle_fit((v[ring] @ frame.T)[:, :2])
@@ -479,6 +509,16 @@ def _discover(
         refine_open_interval(vertices, feature, epsilon)
     from .geometry import hole_segment_count
 
+    classified = []
+    for feature in features:
+        if _rectangular_walls(feature, vertices):
+            if feature['category'] != 'circular_hole':
+                # Three sides of a rectangular notch are straight walls.
+                continue
+            feature['category'] = 'rectangular_hole'
+        feature['id'] = len(classified)
+        classified.append(feature)
+    features = classified
     for feature in features:
         if feature['category'] == 'circular_hole':
             feature['segments'] = hole_segment_count(

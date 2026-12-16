@@ -6,13 +6,13 @@ import os
 import subprocess
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import bpy
 
 from ..cad_mesh_tool.api import apply_result, prepare_selected
-from ..cad_mesh_tool.mesh_io import fingerprint, topology_problem, source_topology
+from ..cad_mesh_tool.mesh_io import fingerprint, topology_problem, source_topology, source_geometry
 from ..cad_mesh_tool.solids import solid_partitions
 from ..cad_mesh_tool.operations import DEFAULTS, normalize
 from ..cad_mesh_tool.processes import kill_tree
@@ -191,12 +191,21 @@ def _result_record(state, source, run_dir, status, reason="", stage="", output=N
         f"{operation_results['perimeter_skipped']} skipped"
         if "perimeter_loops_created" in operation_results else ""
     )
+    gaps = operation_results.get("perimeter_clearances_mm", [])
+    if gaps:
+        reduced = operation_results.get("perimeter_clearances_reduced", 0)
+        row.perimeter_summary += f" | Gap {min(gaps):.2f}–{max(gaps):.2f} mm"
+        if reduced:
+            row.perimeter_summary += f" ({reduced} reduced to fit)"
     row.planar_summary = (
         f"Planar cleanup: {operation_results['planar_edges_removed']} edges removed; "
         f"ngons {operation_results['ngons_before']} -> {operation_results['ngons_after']}"
         if "planar_edges_removed" in operation_results else ""
     )
     metrics = []
+    seams = (manifest or {}).get("exact_seams")
+    if seams and seams["merged_vertices"]:
+        metrics.append(f"{seams['merged_vertices']:,} split vertices rejoined")
     for key, label in (("curves_reduced", "curves reduced"),
                        ("perimeter_loops_created", "loops made"),
                        ("planar_edges_removed", "flat edges removed")):
@@ -258,16 +267,78 @@ def _import_result(state, source, run_dir, status, routing=None):
         raise
 
 
+def _same_position(a, b):
+    # World origins vary with the reconstruction. Compare bounds instead,
+    # leaving manually moved comparison copies visible.
+    from mathutils import Vector
+
+    def center(obj):
+        return obj.matrix_world @ ((Vector(obj.bound_box[0]) + Vector(obj.bound_box[6])) * 0.5)
+
+    return (center(a) - center(b)).length <= 0.001 * max(a.dimensions.length, b.dimensions.length)
+
+
+def show_latest_results(state, offset, view_layer, incomplete=()):
+    """Only replace visibility for a complete, still-current set of solids."""
+    if (not state.hide_previous_results or bpy.context.mode != 'OBJECT'
+            or bpy.context.scene != state.id_data or bpy.context.view_layer != view_layer):
+        return
+    view_layer.update()
+    grouped = defaultdict(list)
+    for row in list(state.results)[offset:]:
+        if row.source:
+            grouped[row.source].append(row)
+    previous = defaultdict(list)
+    for obj in view_layer.objects:
+        if obj.get("lcw_cad_run_id") and obj.get("lcw_cad_status") in COLORS:
+            previous[obj.get("lcw_cad_source_name")].append(obj)
+    for source, rows in grouped.items():
+        if source in incomplete or source.name not in view_layer.objects:
+            continue
+        if any(row.status not in COLORS or row.geometry_status != "PASS" or not row.output
+               or row.output.name not in view_layer.objects or not row.output.visible_get() for row in rows):
+            continue
+        outputs = [row.output for row in rows]
+        source_hash = fingerprint(source)
+        if any(obj.get("cad_source_hash") != source_hash for obj in outputs):
+            continue
+        by_solid = {obj.get("cad_component_index", 0): obj for obj in outputs}
+        replacements = {source: outputs[0]}
+        for obj in previous[source.name]:
+            if obj in outputs or obj in grouped or obj.get("cad_source_hash") != source_hash:
+                continue
+            new = by_solid.get(obj.get("cad_component_index", 0))
+            if new and _same_position(obj, new):
+                replacements[obj] = new
+        for old, new in replacements.items():
+            if not old.visible_get():
+                continue
+            selected = old.select_get()
+            active = view_layer.objects.active == old
+            old.hide_set(True)
+            if selected:
+                new.select_set(True)
+            if active:
+                view_layer.objects.active = new
+
+
 class CADBatch:
     def __init__(self, context, objects, root, preserve_nonmanifold=False,
                  object_issues=None,retry_component=None):
         self.scene = context.scene
+        self.view_layer = context.view_layer
+        self.retry_component = retry_component
         state = self.scene.lcw_cad_reconstruction
         tasks = []
         partition_hashes = {}
         for index, obj in enumerate(objects):
-            groups = solid_partitions([list(p.vertices) for p in obj.data.polygons],
-                                      [list(v.co) for v in obj.data.vertices]) if state.separate_solids else []
+            groups = []
+            if state.separate_solids:
+                local, faces, seams = source_geometry(obj)
+                if seams:
+                    local = [local[i] for i in seams['kept']]
+                    faces = seams['faces']
+                groups = solid_partitions(faces, local)
             if len(groups)>1:
                 partition_hashes[obj.as_pointer()] = fingerprint(obj)
             # Keep source-level structural blockers; component topology is checked
@@ -298,6 +369,7 @@ class CADBatch:
         self.epsilon_mm = state.epsilon_mm
         self.options = {name: bool(getattr(state, name)) for name in DEFAULTS}
         self.preserve_curve_segmentation = bool(state.preserve_curve_segmentation)
+        self.revolved_profiles = bool(getattr(state, 'revolved_profiles', False))
         self.perimeter_clearance_mm = state.perimeter_clearance_mm
         self.hole_detail_factor = state.hole_detail_factor
         self.hole_epsilon_mm = state.hole_epsilon_mm
@@ -374,6 +446,7 @@ class CADBatch:
                              straight_walls=self.straight_walls, operations=self.options,
                              preserve_nonmanifold=self.guarded[index],
                              preserve_curve_segmentation=self.preserve_curve_segmentation,
+                               revolved_profiles=self.revolved_profiles,
                              perimeter_clearance_mm=self.perimeter_clearance_mm,
                              hole_detail_factor=self.hole_detail_factor,hole_epsilon_mm=self.hole_epsilon_mm,
                              component_faces=self.component_faces[index],component_index=self.component_indices[index],
@@ -498,6 +571,8 @@ class CADBatch:
             self._progress()
             return True
         if not self.running and self.next_index >= len(self.objects):
+            if self.retry_component is None:
+                show_latest_results(state, self.row_offset, self.view_layer)
             state.progress = f"Complete: {len(self.objects)} CAD work item(s)"
             return False
         self._progress()

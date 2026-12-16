@@ -29,8 +29,84 @@ def decisions(features, operations, accepted=None, reasons=None,
     return result
 
 
+# Full validations spent on adding supplemental bends to a checkpoint.
+MAX_EXTENSION_TRIES = 24
+
+
+def _extend_validated(result, established, supplemental, operations, attempt, dispose,
+                      plan_profiles, budget, preserve):
+    """Keep the established checkpoint while trying whole independent groups.
+
+    Every accepted combination has passed full validation. Split failed batches
+    in a deterministic order, never splitting a shared profile across attempts.
+    """
+    from .shared_profiles import components
+
+    # A previously validated trim wins over a speculative bend. Never move
+    # one of its vertices as a side effect of a second recovery transaction.
+    blocked = {v for f in established for v in f['vertices']}
+    groups = components(supplemental)
+    eligible = [f for f in supplemental if not blocked.intersection(f['vertices'])]
+    plans = plan_profiles(eligible)
+    coordinated, ordinary = [], []
+    for group in groups:
+        # A single locked endpoint must not block a distant independent seam.
+        # shared_plans only contracts edges with both owners present and no
+        # external incidence. Keep both owners in the same validation batch.
+        compatible = [dict(f, shared_profile=plans[f['id']], segments=plans[f['id']]['segments'])
+                      for f in group if f['id'] in plans]
+        if compatible:
+            coordinated.extend(components(compatible))
+        elif not any(blocked.intersection(f['vertices']) for f in group):
+            ordinary.append(group)
+    # A single combined validation normally suffices. If it fails, retry
+    # the coordinated strips first, keeping the prior accepted geometry.
+    batches = [coordinated + ordinary] if coordinated or ordinary else []
+    if not coordinated and len(ordinary) > 1:
+        # The full set was already refused once.
+        mid = len(ordinary) // 2
+        batches = [ordinary[:mid], ordinary[mid:]]
+    elif not coordinated and len(ordinary) == 1 and len(ordinary[0]) > 1:
+        mid = len(ordinary[0]) // 2
+        batches = [[ordinary[0][:mid]], [ordinary[0][mid:]]]
+    accepted = []
+    tries = 0
+    while batches and tries < min(MAX_EXTENSION_TRIES, budget):
+        batch = batches.pop(0)
+        addition = [f for group in batch for f in group]
+        # Supplemental bends outside this batch stay preserved (SKIP), so a
+        # neighbour in the same rim group keeps its shared vertices exactly.
+        chosen = {f['id'] for f in accepted + addition}
+        deferred = [dict(f, forced_skip_reason='Deferred during supplemental bend recovery')
+                    for f in supplemental if f['id'] not in chosen]
+        selected = decisions(established + accepted + addition + deferred, operations,
+                             preserve_curve_segmentation=preserve)
+        tries += 1
+        try:
+            proposed = attempt(selected)
+        except GeometricConflict:
+            if tries == 1 and ordinary and coordinated:
+                batches.extend((coordinated, ordinary))
+            elif len(batch) > 1:
+                mid = len(batch) // 2
+                batches.extend((batch[:mid], batch[mid:]))
+            elif len(batch[0]) > 1 and not any(f.get('shared_profile') for f in batch[0]):
+                # One connected group of ordinary bends: the half left out is
+                # passed as SKIP, so its shared rim vertices are preserved.
+                mid = len(batch[0]) // 2
+                batches.extend(([batch[0][:mid]], [batch[0][mid:]]))
+            continue
+        if proposed[3]['after']['t'] >= result[3]['after']['t']:
+            dispose(proposed)
+            continue
+        dispose(result)
+        result = proposed
+        accepted.extend(addition)
+    return result, {f['id'] for f in accepted}, tries
+
+
 def recover(features, operations, attempt, dispose, max_attempts=64, screen_attempt=None,
-            preserve_curve_segmentation=False):
+            preserve_curve_segmentation=False, plan_profiles=None):
     """Return a validated candidate and exact skip reasons, or propagate failure.
 
     The callback must validate and release failed temporary data. A full pass is
@@ -58,6 +134,21 @@ def recover(features, operations, attempt, dispose, max_attempts=64, screen_atte
     supplemental=[f for f in features if f.get('measured_axis') and f['id'] in active]
     supplemental_ids={f['id'] for f in supplemental}
     established=[f for f in features if f['id'] not in supplemental_ids]
+    if supplemental and not established and plan_profiles and max_attempts - tries >= 3:
+        # A pure sweep can have no legacy cylinders at all. Try its shared
+        # rows before the ordinary bounded recovery, keeping its budget.
+        plans = plan_profiles(supplemental)
+        if plans:
+            selected = decisions(features, operations, preserve_curve_segmentation=preserve_curve_segmentation)
+            for f in selected:
+                if f['id'] in plans:
+                    plan = plans[f['id']]
+                    f.update(shared_profile=plan, segments=plan['segments'])
+            tries += 1
+            try:
+                return attempt(selected), [], tries
+            except GeometricConflict:
+                pass
     if supplemental and established and max_attempts-tries>=2:
         # New proposals must not turn a previously reconstructable body into
         # an all-protected dependency group. The first attempt above fully
@@ -65,13 +156,28 @@ def recover(features, operations, attempt, dispose, max_attempts=64, screen_atte
         # spending the SAME bounded recovery budget and reporting every omitted
         # proposal. User-disabled operations and non-manifold protection remain
         # enforced by the ordinary callback.
-        result,skipped,used=recover(established,operations,attempt,dispose,
+        # The supplemental bends stay preserved (SKIP) while the established
+        # set is retried, so their rim vertices shared with it stay exact.
+        held = [dict(f, forced_skip_reason='Supplemental bend set failed') for f in supplemental]
+        result,skipped,used=recover(established+held,operations,attempt,dispose,
             max_attempts=max_attempts-tries,screen_attempt=screen_attempt,
             preserve_curve_segmentation=preserve_curve_segmentation)
+        skipped = [row for row in skipped if row['feature'] not in supplemental_ids]
+        recovered = set()
+        if plan_profiles and tries + used < max_attempts:
+            # Established features the retry skipped stay preserved (SKIP)
+            # while the validated checkpoint is extended with whole groups.
+            reasons = {row['feature']: row['reason'] for row in skipped}
+            kept = [dict(f, forced_skip_reason=reasons[f['id']]) if f['id'] in reasons else f
+                    for f in established]
+            result, recovered, extra = _extend_validated(
+                result, kept, supplemental, operations, attempt, dispose, plan_profiles,
+                max_attempts - tries - used, preserve_curve_segmentation)
+            tries += extra
         skipped.extend(dict(feature=f['id'],group='CAD_Skipped',
             reason=f'Supplemental bend set failed: {first_error}; established features retried',
             detected_not_reconstructed=True)
-            for f in supplemental)
+            for f in supplemental if f['id'] not in recovered)
         return result,skipped,tries+used
     accepted = set()
     reasons = {}
@@ -107,12 +213,28 @@ def recover(features, operations, attempt, dispose, max_attempts=64, screen_atte
         else:
             accepted|=group
             dispose(result)
-    for feature_id in active:
-        if feature_id in accepted:continue
+    # Single trials in feature order. When the remaining budget cannot cover
+    # one trial per feature, screen ordered batches and halve failed ones, so a
+    # few bad features do not leave the rest untried.
+    queue = [[feature_id] for feature_id in active if feature_id not in accepted]
+    budget = max_attempts - final_reserve - tries
+    if len(queue) > budget >= 8:
+        # About half the budget screens whole chunks, the rest halves failures.
+        size = -(-2 * len(queue) // budget)
+        flat = [chunk[0] for chunk in queue]
+        queue = [flat[i:i + size] for i in range(0, len(flat), size)]
+    while queue:
+        chunk = queue.pop(0)
         if tries >= max_attempts - final_reserve:
-            reasons[feature_id] = f'Recovery attempt limit ({max_attempts}) reached'
+            for feature_id in chunk:
+                reasons[feature_id] = f'Recovery attempt limit ({max_attempts}) reached'
             continue
-        trial = accepted | {feature_id}
+        remaining = len(chunk) + sum(len(c) for c in queue)
+        if len(chunk) > 1 and remaining <= max_attempts - final_reserve - tries:
+            # Enough budget again: identical to the classic one-by-one search.
+            queue[:0] = [[feature_id] for feature_id in chunk]
+            continue
+        trial = accepted | set(chunk)
         try:
             tries += 1
             result = screen_attempt(decisions(features, operations, trial, reasons,
@@ -120,7 +242,11 @@ def recover(features, operations, attempt, dispose, max_attempts=64, screen_atte
         except Exception as error:
             if not is_geometric_conflict(error):
                 raise
-            reasons[feature_id] = str(error)
+            if len(chunk) == 1:
+                reasons[chunk[0]] = str(error)
+            else:
+                mid = len(chunk) // 2
+                queue[:0] = [chunk[:mid], chunk[mid:]]
         else:
             accepted = trial
             dispose(result)

@@ -167,6 +167,15 @@ def extract_component(snapshot, face_ids, reversed_faces=()):
                   sharp_edges=[[mapping[a],mapping[b]] for a,b in snapshot.get('sharp_edges',[]) if a in mapping and b in mapping],
                   source_vertex_ids=ids, source_face_ids=face_ids)
     result.pop('triangle_polygons',None)
+    if 'source_vertex_groups' in snapshot:
+        groups = [snapshot['source_vertex_groups'][i] for i in ids]
+        result['source_vertex_groups'] = groups
+        result['source_vertex_ids'] = [group[0] for group in groups]
+        merged = sum(len(group) - 1 for group in groups)
+        if merged:
+            result['exact_seams'] = dict(merged_vertices=merged)
+        else:
+            result.pop('exact_seams', None)
     if reversed_faces:
         import numpy as np
         from .geometry import face_normals

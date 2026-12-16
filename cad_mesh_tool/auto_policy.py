@@ -1,5 +1,42 @@
 """Deterministic Auto profiles and final-result ordering; no Blender dependency."""
+import math
+
 from .operations import DEFAULTS
+
+
+def angular_step(reduction):
+    """The slider controls the maximum chord angle, independent of scene scale."""
+    if not 0 <= reduction <= 100:
+        raise ValueError('Curve reduction must be in the range 0 to 100')
+    # 80 keeps the 30 degree default; above it the step grows to 45 degrees,
+    # so 100 gives 8 sides per circle and 2 per quarter turn.
+    if reduction <= 80:
+        return math.radians(37.5 * reduction / 100)
+    return math.radians(30 + 15 * (reduction - 80) / 20)
+
+
+def apply_curve_reduction(features, reduction):
+    """Set local targets first. Derive a validation envelope from actual chord errors."""
+    step = angular_step(reduction)
+    # Numerical floor for Blender's single precision coordinates.
+    envelope = 1e-6
+    for feature in features:
+        if feature['category'] == 'rectangular_hole':
+            continue
+        before = feature['segments_before']
+        span = feature['span']
+        # A noisy quarter turn must not gain a segment at a preset boundary.
+        count = max(2, math.ceil((span - 1e-4) / step)) if step else before
+        target = min(before, count)
+        feature['segments'] = target
+        sagitta = 2 * feature['radius'] * math.sin(span / (4 * target)) ** 2
+        budget = feature['residual'] + sagitta + 1e-6 if target < before else 1e-6
+        feature['auto_deviation_m'] = budget
+        if feature['category'] == 'circular_hole':
+            feature['hole_deviation_m'] = budget
+        else:
+            envelope = max(envelope, budget)
+    return envelope
 
 
 def solid_order(partitions, retry=None):
@@ -12,7 +49,7 @@ def solid_order(partitions, retry=None):
 
 def variants(features):
     curved = bool(features)
-    holes = any(f['category'] == 'circular_hole' for f in features)
+    holes = any(f['category'] in {'circular_hole', 'rectangular_hole', 'concave_arc'} for f in features)
     # Establish a fully validated planar baseline before expensive curve
     # recovery, so a worker deadline can retain useful completed geometry.
     result = ([('keep_segments', dict(DEFAULTS, perimeter_loops=False), True)]
@@ -21,6 +58,13 @@ def variants(features):
     if holes:
         result.append(('full_loops', dict(DEFAULTS), False))
     return result
+
+
+def fast_complete(trial, objective):
+    preferred = 'full_loops' if objective == 'EDITABLE' else 'full'
+    return (trial['variant'] == preferred and trial['status'] == 'PASS'
+            and not trial['untreated'] and trial['triangles'] < trial['before']
+            and (objective != 'EDITABLE' or trial['loops'] > 0))
 
 
 def fallback_variant(features, trials):

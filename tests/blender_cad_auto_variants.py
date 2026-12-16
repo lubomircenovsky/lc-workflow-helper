@@ -36,14 +36,15 @@ bpy.context.scene.collection.objects.link(obj)
 snapshot = capture(obj)
 
 
-def run(parallel):
+def run(parallel, search='THOROUGH', objective='LIGHTWEIGHT'):
     root = Path(tempfile.mkdtemp(prefix='cad_variants_')) / 'run'
     root.mkdir()
     (root / 'source.json').write_text(json.dumps(snapshot))
     profile = dict(epsilon_m=.0015, hole_detail_factor=.5, hole_epsilon_mm=1.5, perimeter_clearance_mm=1.5,
                    method='CAD_AUTO', delivery='CAD_AUTO_VARIANTS', source_name=obj.name,
                    source_hash=snapshot['source_hash'], code_hash=code_hash(), tool_version='0.4.1',
-                   sample_count=20000, unit_scale=1.0, retry_component=None)
+                   sample_count=20000, unit_scale=1.0, retry_component=None,
+                   auto_search=search, auto_objective=objective)
     if parallel:
         slots = root.parent / 'slots'
         slots.mkdir()
@@ -64,4 +65,12 @@ parallel = run(True)
 assert sequential[:3] == parallel[:3], (sequential[:2], parallel[:2])
 assert len(sequential[1]) >= 2
 assert all(parallel[3]) and not any(sequential[3]), 'parallel variants run in child processes'
+for objective, preferred in [('LIGHTWEIGHT', 'full'), ('EDITABLE', 'full_loops')]:
+    fast = run(False, 'FAST', objective)
+    assert fast[0] == preferred, fast[:2]
+    assert [row[0] for row in fast[1]] == ['keep_segments', preferred], fast[1]
+    assert fast[2][-1] == sequential[2][1 if objective == 'LIGHTWEIGHT' else 2]
+    concurrent = run(True, 'FAST', objective)
+    assert concurrent[0] == preferred, concurrent[:2]
+    assert all(concurrent[3])
 print('PASS blender_cad_auto_variants', parallel[0], len(parallel[1]))

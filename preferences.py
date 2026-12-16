@@ -42,6 +42,11 @@ def sync_icon_preference(context: bpy.types.Context) -> None:
 class LCW_AddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
+    step_python: StringProperty(
+        name="STEP Python", subtype="FILE_PATH",
+        description="Absolute path to a trusted external Python with cadquery-ocp-novtk for optional STEP import",
+    )
+
     use_colored_icons: BoolProperty(
         name="Colored Panel Icons",
         description="Use the add-on's own icons (gold Favorites star, colored result states); off uses Blender's built-in icons",
@@ -88,6 +93,7 @@ class LCW_AddonPreferences(bpy.types.AddonPreferences):
         layout.label(text="Workflow presets and main category order are stored in each .blend file.")
         layout.label(text="Use the N-panel to create, edit, and run workflow presets.")
         layout.prop(self, "use_colored_icons")
+        layout.prop(self, "step_python")
         box = layout.box()
         box.label(text="Bakers")
         box.prop(self, "substance_baker_executable")

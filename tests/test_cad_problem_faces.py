@@ -6,7 +6,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cad_reconstruction.problem_faces import intersection_polygons, load_intersections, triangle_polygons
+from cad_mesh_tool.solids import extract_component
+from cad_reconstruction.problem_faces import (auto_stage, intersection_polygons, load_auto_intersections,
+                                              load_intersections, triangle_polygons)
 
 # Two quads (0, 1) and a triangle (2); quads are split into two triangles each.
 FULL = dict(
@@ -54,6 +56,36 @@ class ProblemFacesTest(unittest.TestCase):
             (run / "validation_source.json").unlink()
             with self.assertRaises(FileNotFoundError):
                 load_intersections(run)
+
+    def test_auto_solid_maps_like_extract_component(self):
+        # Solid of polygons 1 and 2: its triangles are source triangles 2, 3, 4.
+        snapshot = dict(FULL, vertices=[[i, 0, 0] for i in range(11)], materials=[0, 0, 0],
+                        normals=[[0, 0, 1]] * 11, source_hash="h")
+        body = extract_component(snapshot, [1, 2])
+        expected = sorted({body["source_face_ids"][p] for t in (0, 2) for p in triangle_polygons(body)[t]})
+        pairs = {"intersections": [{"a": 0, "b": 2}]}
+        self.assertEqual(intersection_polygons(FULL, pairs, faces=[1, 2]), (expected, 1))
+        self.assertEqual(expected, [1, 2])
+        manifest = dict(source_hash="h", partitions=[{"faces": [0]}, {"faces": [1, 2]}],
+                        bodies=[dict(component_index=1, winner=None, source_intersections=pairs)])
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            (run / "source.json").write_text(json.dumps(snapshot), encoding="utf-8")
+            (run / "auto_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(load_auto_intersections(run, 1), ("h", [1, 2], 1))
+            with self.assertRaises(FileNotFoundError):
+                load_auto_intersections(run, 0)
+            manifest["bodies"][0]["source_repair"] = {"cap_faces": 2}
+            (run / "auto_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_auto_intersections(run, 1)
+
+    def test_auto_stage(self):
+        crossing = {"intersections": [{"a": 0, "b": 1}]}
+        self.assertEqual(auto_stage(dict(winner=None, source_intersections=crossing)), "source_geometry")
+        self.assertEqual(auto_stage(dict(winner=None, topology=dict(boundary=4))), "preflight")
+        self.assertIsNone(auto_stage(dict(winner=None, topology=dict(nonmanifold=2))))
+        self.assertIsNone(auto_stage(dict(winner="solid_0000/full", source_intersections=crossing)))
 
 
 if __name__ == "__main__":

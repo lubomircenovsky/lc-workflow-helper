@@ -136,7 +136,7 @@ def tessellation(boundaries):
     for ring in boundaries:
         edges.extend((offset + i, offset + (i + 1) % len(ring)) for i in range(len(ring)))
         offset += len(ring)
-    vv, _, ff, orig, _, _ = delaunay_2d_cdt([Vector(p) for p in points], edges, [], 0, 1e-8, True)
+    vv, out_edges, ff, orig, orig_edges, _ = delaunay_2d_cdt([Vector(p) for p in points], edges, [], 0, 1e-8, True)
     if any(len(ref) != 1 for ref in orig):
         raise GeometricConflict('CDT created ambiguous/intersecting constraints')
     result = []
@@ -150,7 +150,71 @@ def tessellation(boundaries):
             if abs(orient(*points[ids])) < 1e-16:
                 continue
             result.append(ids)
+    if not _closed(result, edges):
+        # Collinear boundary vertices closer than float32 can place a sliver's
+        # centroid on the wrong side. Classify by crossings of constraint edges
+        # instead, and only accept that when it closes every ring exactly.
+        constrained = {frozenset(e) for e, refs in zip(out_edges, orig_edges) if refs}
+        parity = _parity_inside(ff, constrained)
+        if parity is not None:
+            parity = [ids for ids in ([orig[i][0] for i in f] for f in parity)
+                      if abs(orient(*points[ids])) >= 1e-16]
+            # Only float32 slivers may change side; anything else (e.g. nested
+            # rings, where parity and the centroid test disagree) keeps the old result.
+            resolution = 1e-6 * float(np.abs(points).max())
+            changed = {tuple(f) for f in parity} ^ {tuple(f) for f in result}
+            if _closed(parity, edges) and all(
+                    abs(orient(*points[list(f)])) <= resolution * max(
+                        np.linalg.norm(points[f[i]] - points[f[i - 1]]) for i in range(3))
+                    for f in changed):
+                result = parity
     return points, result
+
+
+def _closed(triangles, constraint_edges):
+    """Every constraint edge bounds one triangle and every other edge two."""
+    used = Counter(frozenset(e) for f in triangles for e in zip(f, f[1:] + f[:1]))
+    required = {frozenset(e) for e in constraint_edges}
+    return all(used[e] == 1 for e in required) and all(
+        n == 2 for e, n in used.items() if e not in required)
+
+
+def _parity_inside(triangles, constrained):
+    """Inside CDT triangles by flood fill: crossing a constraint edge flips side.
+
+    Seeds are convex-hull edges (outside unless constrained). Returns None
+    when the labels contradict each other.
+    """
+    owners = {}
+    for t, f in enumerate(triangles):
+        for e in zip(f, f[1:] + f[:1]):
+            owners.setdefault(frozenset(e), []).append(t)
+    state = [None] * len(triangles)
+    stack = []
+    for e, ts in owners.items():
+        if len(ts) == 1:
+            if state[ts[0]] is None:
+                state[ts[0]] = e in constrained
+                stack.append(ts[0])
+            elif state[ts[0]] != (e in constrained):
+                return None
+    while stack:
+        t = stack.pop()
+        f = triangles[t]
+        for e in zip(f, f[1:] + f[:1]):
+            e = frozenset(e)
+            for u in owners[e]:
+                if u == t:
+                    continue
+                side = state[t] != (e in constrained)
+                if state[u] is None:
+                    state[u] = side
+                    stack.append(u)
+                elif state[u] != side:
+                    return None
+    if None in state:
+        return None
+    return [f for f, keep in zip(triangles, state) if keep]
 
 
 def annulus_quality(outer, inner):
@@ -367,44 +431,17 @@ def choose_perimeter(
     if sizes_override is not None:
         sizes = list(sizes_override)
     elif radius and preferred_clearance_m:
-        # A nonzero user value is a constraint, not a hint to silently shrink.
         sizes = [radius + preferred_clearance_m]
     else:
-        sizes = (
-            list(
-                dict.fromkeys(
-                    [
-                        max(radius + max(0.002, 0.25 * radius), 0.008),
-                        radius + max(0.002, 0.25 * radius),
-                        radius + max(0.002, 0.125 * radius),
-                        radius + 0.002,
-                        radius + 0.001,
-                        radius + 0.0005,
-                        radius + 0.00025,
-                    ]
-                )
-            )
-            if radius
-            else [None]
-        )
+        sizes = automatic_support_sizes(radius) if radius else []
     squares = []
     for size in sizes:
         for degree in [0, 15, 30, 45, 60, 75]:
             a = math.radians(degree)
             rot = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
-            if radius:
-                corners = (
-                    np.array([[-size, -size], [size, -size], [size, size], [-size, size]]) @ rot.T + center
-                )
-            else:
-                local = (hole - center) @ rot
-                low = local.min(0) - 0.002
-                high = local.max(0) + 0.002
-                corners = (
-                    np.array([[low[0], low[1]], [high[0], low[1]], [high[0], high[1]], [low[0], high[1]]])
-                    @ rot.T
-                    + center
-                )
+            corners = (
+                np.array([[-size, -size], [size, -size], [size, size], [-size, size]]) @ rot.T + center
+            )
             reason = None
             if not all(inside(p, outer) for p in corners) or contacts(corners, outer):
                 reason = 'outer_boundary'
@@ -418,23 +455,7 @@ def choose_perimeter(
             if reason:
                 attempts.append(dict(degree=degree, size=size, rejected=reason))
                 continue
-            if radius:
-                squares.append((corners, degree, size))
-                continue
-            for divisions in ([1, 2, 4, 8, 16] if radius else [1, 2, 4, 8, 16, 32, 64]):
-                sq = np.array(
-                    [
-                        p + (q - p) * k / divisions
-                        for p, q in zip(corners, np.roll(corners, -1, axis=0))
-                        for k in range(divisions)
-                    ]
-                )
-                q = annulus_quality(sq, hole)
-                attempts.append(
-                    dict(degree=degree, size=size, divisions=divisions, q=q if math.isfinite(q) else None)
-                )
-                if q <= 20:
-                    return sq, attempts
+            squares.append((corners, degree, size))
     if radius:
         # Rank vertex count before clearance/rotation. Auto may use a wider
         # support; explicit clearance uses exactly one size. Keep the existing
@@ -492,7 +513,8 @@ def choose_perimeter(
             denominator = 1 + np.sum(previous * normals, axis=1)
             if np.all(denominator > 1e-6):
                 offset = (previous + normals) / denominator[:, None]
-                for clearance in (0.002, 0.0015, 0.001, 0.0005, 0.00025):
+                gaps = [preferred_clearance_m] if preferred_clearance_m else (0.002, 0.0015, 0.001, 0.0005, 0.00025)
+                for clearance in gaps:
                     contour = hole + clearance * offset
                     reason = None
                     if not all(inside(p, outer) for p in contour) or contacts(contour, outer):
@@ -527,10 +549,21 @@ def choose_perimeter(
     return None, attempts
 
 
-def select_rim_samples(ids, theta, count, span, full):
-    """Choose distinct rim vertices in order with minimum angular error."""
+# Upper bound on shared rim vertices held at source positions in one candidate.
+MAX_SHARED_RIM_PINS = 256
+
+
+def select_rim_samples(ids, theta, count, span, full, required=()):
+    """Choose distinct rim vertices in order with minimum angular error.
+
+    Every vertex in ``required`` must be selected (a rim shared with a
+    neighbouring bend); a mapping that cannot keep them all is a conflict.
+    """
     ordered = sorted(ids, key=lambda i: (theta[i], i))
     m = len(ordered)
+    must = {j for j, vi in enumerate(ordered) if vi in required}
+    if len(must) != len(set(required)):
+        raise GeometricConflict('Required rim sample is not on this rim')
     if count > m:
         raise GeometricConflict('Too few independent rim samples')
     targets = [span * k / (count if full else count - 1) for k in range(count)]
@@ -544,7 +577,8 @@ def select_rim_samples(ids, theta, count, span, full):
         best_index = -1
         for j in range(k, m - (count - k) + 1):
             i = j - 1
-            if costs[i] < best:
+            # A transition from before a required sample would skip it.
+            if i in must or costs[i] < best:
                 best = costs[i]
                 best_index = i
             distance = abs(theta[ordered[j]] - targets[k])
@@ -554,7 +588,8 @@ def select_rim_samples(ids, theta, count, span, full):
             previous[j] = best_index
         costs = next_costs
         parents.append(previous)
-    end = min(range(count - 1, m), key=lambda j: (costs[j], j)) if full else m - 1
+    first_end = max([count - 1, *must])
+    end = min(range(first_end, m), key=lambda j: (costs[j], j)) if full else m - 1
     if not math.isfinite(costs[end]):
         raise GeometricConflict('No ordered rim sample mapping')
     selected = [end]
@@ -589,6 +624,8 @@ def reconstruct(
     preferred_clearance_m=0.0,
     locked_faces=(),
     clearance_policy='fixed',
+    shared_rim_pins=frozenset(),
+    _shared_rim_round=0,
 ):
     """Build one candidate mesh from the immutable snapshot and feature decisions.
 
@@ -607,6 +644,13 @@ def reconstruct(
 
     Every geometric refusal raises GeometricConflict so recovery can retry
     with fewer features. The result is a plain dict (candidate.json).
+
+    Two bends that disagree about a shared rim vertex (different analytic
+    targets, aliases, or keep/delete) do not abort the whole selection. The
+    bends sharing that rim first get one common segment count; vertices that
+    still disagree are then pinned at their source position in every rim that
+    contains them (a rim that cannot hold its pins gets more segments).
+    The candidate is rebuilt each time. Full validation still decides.
     """
     from .operations import normalize
 
@@ -665,11 +709,20 @@ def reconstruct(
             )
         )
     # --- Phase 2: analytic cylinder rims
+    # A rim shared with a preserved (skipped, disabled or protected) region
+    # keeps those vertices exactly, like a rim shared with another bend.
+    pins = frozenset(shared_rim_pins) | {vi for fi in protected_faces for vi in F[fi]}
+    rim_conflicts = {}
+    rim_owners = {}
+    rim_capacity = {}
     CY = [c for c in features if c.get('decision', 'REBUILD') == 'REBUILD']
     for cy in CY:
         if claimed.intersection(cy['faces']):
             raise ValueError('Overlapping cylinder ownership')
         claimed.update(cy['faces'])
+        if cy.get('shared_profile'):
+            keep[cy['shared_profile']['drop']] = False
+            continue
         frame = np.array(cy['frame'])
         origin = np.array(cy['origin'])
         p = (V - origin) @ frame.T
@@ -680,10 +733,12 @@ def reconstruct(
         chosen = set()
         rim_vertices = set()
         avoided_move = 0.0
+        pinned_move = 0.0
         rims, skew_intervals = _cylinder_rim_data(cy, p)
+        sampling = []
         for ids, end_normal, end_d in rims:
-            rim_vertices.update(ids)
-            level = float(p[ids, 2].mean())
+            for vi in ids:
+                rim_owners.setdefault(vi, set()).add(cy['id'])
             theta = {
                 i: float((math.atan2(p[i, 1] - c[1], p[i, 0] - c[0]) - cy['start']) % (2 * math.pi))
                 for i in ids
@@ -695,7 +750,25 @@ def reconstruct(
             start_angle = min(theta.values()) if skew_intervals else 0.0
             end_span = max(theta.values()) - start_angle if skew_intervals else cy['span']
             sample_theta = {i: a - start_angle for i, a in theta.items()}
-            row = select_rim_samples(ids, sample_theta, n if cy['full'] else n + 1, end_span, cy['full'])
+            sampling.append((ids, end_normal, end_d, theta, start_angle, end_span, sample_theta))
+        capacity = min(len(ids) for ids, *_ in sampling) - (0 if cy['full'] else 1)
+        rim_capacity[cy['id']] = capacity
+        while True:
+            try:
+                planned = [
+                    select_rim_samples(ids, sample_theta, n if cy['full'] else n + 1, end_span, cy['full'],
+                                       required=pins.intersection(ids))
+                    for ids, _, _, _, _, end_span, sample_theta in sampling
+                ]
+                break
+            except GeometricConflict:
+                # Pinned shared samples need room: add segments up to the source.
+                if n >= capacity or not any(pins.intersection(ids) for ids, *_ in sampling):
+                    raise
+                n += 1
+        cy['segments'] = n
+        for (ids, end_normal, end_d, theta, start_angle, end_span, sample_theta), row in zip(sampling, planned):
+            rim_vertices.update(ids)
             preserve_samples = len(row) == len(ids)
             for k, vi in enumerate(row):
                 angle = start_angle + end_span * k / n
@@ -708,11 +781,14 @@ def reconstruct(
                     else:
                         z = (end_d - end_normal[:2] @ xy) / end_normal[2]
                     target = np.array([*xy, z]) @ frame + origin
-                    if preserve_samples:
+                    if vi in pins:
+                        # Checked first: a pin over the limit needs review in either mode.
+                        pinned_move = max(pinned_move, float(np.linalg.norm(target - V[vi])))
+                    elif preserve_samples:
                         avoided_move = max(avoided_move, float(np.linalg.norm(target - V[vi])))
+                    elif vi in changed and np.linalg.norm(np.array(vertices[vi]) - target) > 1e-6:
+                        rim_conflicts.setdefault(vi, 'Conflicting shared analytic endpoint')
                     else:
-                        if vi in changed and np.linalg.norm(np.array(vertices[vi]) - target) > 1e-6:
-                            raise GeometricConflict('Conflicting shared analytic endpoint')
                         vertices[vi] = target.tolist()
                         changed.add(vi)
                 chosen.add(vi)
@@ -721,7 +797,8 @@ def reconstruct(
             # surfaces need a consistent edge contraction, not deleted corners.
             for vi, replacement in rim_aliases(ids, row, theta, cy['full']).items():
                 if vi in rim_alias and rim_alias[vi] != replacement:
-                    raise GeometricConflict('Conflicting shared transition rim mapping')
+                    rim_conflicts.setdefault(vi, 'Conflicting shared transition rim mapping')
+                    continue
                 rim_alias[vi] = replacement
             if cy['full']:
                 fullrings[frozenset(ids)] = (cy, row)
@@ -747,8 +824,60 @@ def reconstruct(
                     source_vertices=cy['vertices'],
                 )
             )
+        if pinned_move > max(0.001, 0.05 * cy['radius']):
+            review_features.append(
+                dict(
+                    id=cy['id'],
+                    category=cy['category'],
+                    group='CAD_Review_Constrained',
+                    reason='Shared rim vertex kept at its source position for a neighbouring bend',
+                    avoided_displacement_m=pinned_move,
+                    source_vertices=cy['vertices'],
+                    # Unlike retained original samples, a pin distorts the
+                    # analytic sampling of this bend: the result needs review.
+                    requires_review=True,
+                )
+            )
     retained = {i for rows in grids.values() for row in rows for i in row}
     conflicting = {i for i in retained if not keep[i]}
+    if rim_conflicts or conflicting:
+        for vi in sorted(conflicting):
+            rim_conflicts.setdefault(vi, 'Shared retained/deleted vertex conflict')
+        restart = None
+        if _shared_rim_round == 0:
+            # Bends meeting on one rim (a mitred corner) sample it alike only
+            # with one segment count: use the largest of each touching group.
+            by_id = {cy['id']: cy for cy in CY}
+            groups = []
+            for vi in sorted(rim_conflicts):
+                owners = set(rim_owners.get(vi, ()))
+                for group in [g for g in groups if g & owners]:
+                    owners |= group
+                    groups.remove(group)
+                groups.append(owners)
+            raised = False
+            for group in groups:
+                count = max(by_id[i]['segments'] for i in group)
+                for i in group:
+                    target = min(count, rim_capacity.get(i, count))
+                    if by_id[i]['segments'] < target:
+                        by_id[i]['segments'] = target
+                        raised = True
+            if raised:
+                restart = frozenset(shared_rim_pins)
+        if restart is None:
+            fresh = set(rim_conflicts) - pins
+            # Only conflict pins count; preserved-region vertices are free.
+            if fresh and len(shared_rim_pins) + len(fresh) <= MAX_SHARED_RIM_PINS:
+                restart = frozenset(shared_rim_pins) | fresh
+        if restart is not None:
+            return reconstruct(
+                snapshot, features, operations, protection, preserve_curve_segmentation,
+                preferred_clearance_m, locked_faces, clearance_policy,
+                shared_rim_pins=restart, _shared_rim_round=_shared_rim_round + 1,
+            )
+        if not conflicting:
+            raise GeometricConflict(rim_conflicts[min(rim_conflicts)])
     if conflicting:
         raise GeometricConflict(
             'Shared retained/deleted vertex conflict: '
@@ -756,6 +885,15 @@ def reconstruct(
             + str([cy['id'] for cy in CY if conflicting.intersection(cy['vertices'])])
         )
     changed.update(np.flatnonzero(~keep).tolist())
+    for cy in CY:
+        if cy.get('shared_profile'):
+            if changed.intersection(cy['vertices']) != set(cy['shared_profile']['drop']):
+                raise GeometricConflict('Shared strip conflicts with a neighbouring trim')
+            local = (V - cy['origin']) @ np.asarray(cy['frame']).T
+            rims, _ = _cylinder_rim_data(cy, local)
+            counts = [sum(bool(keep[i]) for i in ids) - 1 for ids, _, _ in rims]
+            cy['segments'] = min(counts)
+            cy['shared_profile'] = dict(cy['shared_profile'], segments=cy['segments'], rim_segments=counts)
     # --- Phase 3: locked dependencies
     skipped = [feature for feature in features if feature.get('decision') == 'SKIP']
     if locked_faces:
@@ -790,8 +928,16 @@ def reconstruct(
             fullrings[frozenset(ids)] = (cy, list(ids))
             perimeter_vertices.update(ids)
     claimed.update(protected_faces)
+    # Shared strips only contract interior cross-sections. Merely touching
+    # their unchanged outer trim cannot turn a cutout into a hole support.
+    incident_cylinders = [cy for cy in CY if not cy.get('shared_profile')]
     # --- Phase 4: planar regions, hole supports and re-tessellation
     groups = planar_regions(V, F, normals, adj, claimed, stable_seeds=True)
+    # Even at zero reduction an unchanged slot still needs its requested
+    # support. Only wake an otherwise untouched patch with an inner boundary.
+    supported = {vi for cy in incident_cylinders
+                 if operations['perimeter_loops'] and cy['category'] in {'concave_arc', 'circular_hole'}
+                 for vi in cy['vertices']}
     corners = np.array(snapshot['normals'])
     off = np.cumsum([0] + [len(f) for f in F])
     outfaces = []
@@ -801,6 +947,7 @@ def reconstruct(
     materials = []
     patches = []
     perimeters = []
+    promoted = []  # output faces of untouched planes offered for n-gon cleanup
     transitions = []
     split_edges = {}
 
@@ -817,26 +964,36 @@ def reconstruct(
         vertices.append(np.asarray(p).tolist())
         return len(vertices) - 1
 
+    modified = changed | perimeter_vertices
     for gid, fs in enumerate(groups):
-        touched = any((changed | perimeter_vertices).intersection(F[fi]) for fi in fs)
+        touched = any(modified.intersection(F[fi]) for fi in fs)
+        if not touched and supported and any(supported.intersection(F[fi]) for fi in fs):
+            try:
+                boundaries = loops([F[i] for i in fs])
+            except GeometricConflict:
+                # A non-simple patch outside the edit can remain untouched.
+                boundaries = []
+            if len(boundaries) > 1:
+                def loop_area(ring):
+                    points = V[ring] - V[ring[0]]
+                    return np.linalg.norm(np.cross(points, np.roll(points, -1, axis=0)).sum(0))
+
+                outside_ring = max(boundaries, key=loop_area)
+                touched = any(supported.intersection(r) for r in boundaries if r is not outside_ring)
         if not touched:
             # Regions untouched by reconstruction are not automatically eligible for dissolve.
             old_roles = snapshot.get('cad_roles') or []
             protected_roles = {'PERIMETER_RING', 'PERIMETER_STRAIGHT', 'DETAIL_REBUILT', 'LOCKED_FEATURE'}
+            # Same rule with or without preserved segmentation: an untouched plane
+            # beside a rebuilt bend still becomes an n-gon for manual editing.
             safe_background = (
-                preserve_curve_segmentation
-                and operations['background_cleanup']
+                operations['background_cleanup']
                 and len({snapshot['materials'][fi] for fi in fs}) == 1
                 and not any(fi < len(old_roles) and old_roles[fi] in protected_roles for fi in fs)
             )
-            if preserve_curve_segmentation:
-                role = 'BACKGROUND_PLANE' if safe_background else 'PROTECTED_OTHER'
-            else:
-                role = (
-                    'BACKGROUND_PLANE'
-                    if operations['background_cleanup'] and not CY and not perimeter_only
-                    else 'PROTECTED_OTHER'
-                )
+            role = 'BACKGROUND_PLANE' if safe_background else 'PROTECTED_OTHER'
+            if role == 'BACKGROUND_PLANE':
+                promoted.append(range(len(outfaces), len(outfaces) + len(fs)))
             for fi in fs:
                 source_role = old_roles[fi] if old_roles and not preserve_curve_segmentation else role
                 add(F[fi], corners[off[fi] : off[fi + 1]], source_role, 'retained', snapshot['materials'][fi])
@@ -849,7 +1006,7 @@ def reconstruct(
         if any(np.min(corners[off[fi] : off[fi + 1]] @ normal) < math.cos(math.radians(0.1)) for fi in fs):
             raise GeometricConflict('Shading boundary in planar patch')
         ids = sorted({i for fi in fs for i in F[fi]})
-        attached = [cy for cy in CY if set(ids) & set(cy['vertices'])]
+        attached = [cy for cy in incident_cylinders if set(ids) & set(cy['vertices'])]
         boundary_loops = loops([F[i] for i in fs])
         collapsed_boundary = any(sum(bool(keep[i]) for i in ring) < 3 for ring in boundary_loops)
         if (
@@ -965,7 +1122,7 @@ def reconstruct(
         processed = set()
         for old, ring in hole_pairs:
             entry = fullrings.get(frozenset(old))
-            affected = bool(entry) or any(set(old) & set(cy['vertices']) for cy in CY)
+            affected = bool(entry) or any(set(old) & set(cy['vertices']) for cy in incident_cylinders)
             if not affected:
                 outside.append(ring)
                 continue
@@ -978,47 +1135,18 @@ def reconstruct(
                 xy = np.array([uv(i) for i in other_ring])
                 other_entry = fullrings.get(frozenset(other_old))
                 actual_obstacles.append(xy)
-                if operations['perimeter_loops'] and other_entry and frozenset(other_old) not in processed:
+                if (operations['perimeter_loops'] and other_entry
+                        and other_entry[0]['category'] == 'circular_hole'
+                        and frozenset(other_old) not in processed):
                     reserve = math.sqrt(2) * (other_entry[0]['radius'] + 0.00025) / math.cos(math.pi / 32)
                     angles = np.arange(32) * 2 * math.pi / 32
                     xy = xy.mean(0) + reserve * np.column_stack((np.cos(angles), np.sin(angles)))
                 obstacles.append(xy)
             obstacles += squares
             actual_obstacles += squares
-            radius = entry[0]['radius'] if entry else None
-            from .sparse_perimeter import choose as choose_sparse
-
-            sparse = choose_sparse(hole, outer, obstacles) if radius is None else None
-            if radius is None and sparse is None:
-                # Large cutouts have long straight wall edges. A narrow local
-                # annulus cannot meet Q if those edges remain a single segment.
-                refined = []
-                for a, b in zip(ring, ring[1:] + ring[:1]):
-                    length = np.linalg.norm(np.array(vertices[b]) - vertices[a])
-                    divisions = max(1, math.ceil(length / 0.02))
-                    if divisions > 1:
-                        seq = split_edges.get((a, b))
-                        if seq is None:
-                            seq = (
-                                [a]
-                                + [
-                                    point(
-                                        np.array(vertices[a])
-                                        + (np.array(vertices[b]) - vertices[a]) * k / divisions
-                                    )
-                                    for k in range(1, divisions)
-                                ]
-                                + [b]
-                            )
-                            split_edges[(a, b)] = seq
-                            split_edges[(b, a)] = seq[::-1]
-                        refined.extend(seq[:-1])
-                    else:
-                        refined.append(a)
-                ring = refined
-                hole = np.array([uv(i) for i in ring])
+            radius = entry[0]['radius'] if entry and entry[0]['category'] == 'circular_hole' else None
             center = None
-            if entry:
+            if radius is not None:
                 cy = entry[0]
                 cp = (
                     np.array(
@@ -1031,14 +1159,36 @@ def reconstruct(
                     + cy['origin']
                 )
                 center = ((cp - origin) @ frame.T)[:2]
-            if radius is not None and not operations['perimeter_loops']:
+            if not operations['perimeter_loops']:
                 sq, attempts = None, []
+            elif radius is None:
+                from .sparse_perimeter import choose as choose_sparse
+
+                # Prefer the exact gap. Auto may reduce it locally, keeping
+                # straight walls untouched and the support aligned throughout.
+                # With no explicit distance, use a fraction of the narrow
+                # dimension in the cutout's own axes.
+                edges = np.roll(hole, -1, axis=0) - hole
+                axis = edges[np.linalg.norm(edges, axis=1).argmax()]
+                axis = axis / max(np.linalg.norm(axis), 1e-12)
+                width = min(np.ptp(hole @ axis), np.ptp(hole @ [-axis[1], axis[0]]))
+                gap = preferred_clearance_m or float(width / 8)
+                gaps = [gap]
+                if not preferred_clearance_m or clearance_policy == 'shrink':
+                    gaps.extend(gap * scale for scale in (.9, .8, .7, .6, .5, .375, .25, .125))
+                sq, attempts = None, []
+                for distance in gaps:
+                    sparse = choose_sparse(hole, outer, actual_obstacles, distance)
+                    if sparse is not None:
+                        sq, trial = sparse
+                    else:
+                        sq, trial = choose_perimeter(hole, outer, actual_obstacles,
+                                                     preferred_clearance_m=distance)
+                    attempts.extend(trial)
+                    if sq is not None:
+                        break
             else:
-                sq, attempts = (
-                    sparse
-                    if sparse is not None
-                    else choose_perimeter(hole, outer, obstacles, radius, center, preferred_clearance_m)
-                )
+                sq, attempts = choose_perimeter(hole, outer, obstacles, radius, center, preferred_clearance_m)
             if sq is None and radius is not None and operations['perimeter_loops']:
                 # Future squares are a planning reservation, not existing
                 # geometry. Retry against real contours and already-built
@@ -1068,7 +1218,6 @@ def reconstruct(
                     if sq is not None:
                         break
             if sq is None:
-                boundary_limited = radius is not None
                 outside_vertices = sum(not inside(x, outer) for x in hole)
                 touches_outer = contacts(hole, outer)
                 clear_outer = not outside_vertices and not touches_outer
@@ -1076,7 +1225,7 @@ def reconstruct(
                     contacts(hole, o) or any(inside(x, hole) for x in o) or inside(hole[0], o)
                     for o in actual_obstacles
                 )
-                if not boundary_limited or not clear_outer or not clear_obstacles:
+                if not clear_outer or not clear_obstacles:
                     source_outer = np.array([uv(i) for i in oldloops[0]])
                     source_hole = np.array([uv(i) for i in old])
                     source_outside = sum(not inside(x, source_outer) for x in source_hole)
@@ -1102,7 +1251,7 @@ def reconstruct(
                         ids=[],
                         hole=ring,
                         attempts=attempts,
-                        kind='circular',
+                        kind='circular' if radius is not None else 'compound',
                         layout='direct_join',
                         strips=[],
                         feature_id=entry[0]['id'] if entry else None,
@@ -1118,7 +1267,8 @@ def reconstruct(
             outside.append(square)
             annuli.append((square, ring))
             squares.append(sq)
-            layout = attempts[-1] if sparse is not None else None
+            layout = attempts[-1] if attempts[-1].get('strips') else None
+            gap = attempts[-1]['size'] - radius if radius is not None else attempts[-1]['clearance']
             layouts.append(layout)
             ids_all = square + ring
             perimeters.append(
@@ -1129,15 +1279,13 @@ def reconstruct(
                     attempts=attempts,
                     kind='circular' if radius is not None else 'compound',
                     support_shape=attempts[-1].get('shape', 'square'),
-                    clearance_m=attempts[-1]['size'] - radius if radius is not None else None,
+                    clearance_m=gap,
                     **(
                         dict(requested_clearance_m=preferred_clearance_m)
-                        if radius is not None
-                        and preferred_clearance_m
-                        and attempts[-1]['size'] < radius + preferred_clearance_m - 1e-12
+                        if preferred_clearance_m and gap < preferred_clearance_m - 1e-12
                         else {}
                     ),
-                    layout='straight_strips' if layout else 'triangulated',
+                    layout=layout['layout'] if layout else 'triangulated',
                     strips=[[ids_all[i] for i in f] for f in layout['strips']] if layout else [],
                 )
             )
@@ -1161,7 +1309,7 @@ def reconstruct(
             return added
 
         # A cap touching several cylinders is a rebuilt detail, not background.
-        attached = [cy for cy in CY if set(ids) & set(cy['vertices'])]
+        attached = [cy for cy in incident_cylinders if set(ids) & set(cy['vertices'])]
         direct_join = any(p['patch'] == gid and p.get('layout') == 'direct_join' for p in perimeters)
         cap = (
             bool(attached)
@@ -1193,6 +1341,13 @@ def reconstruct(
         patches.append(dict(id=gid, old_faces=fs, new_faces=new, role=role))
     # --- Phase 5: cylinder surfaces and locked faces
     for cy in CY:
+        if cy.get('shared_profile'):
+            from .shared_profiles import strip_faces
+
+            for ids, ns in strip_faces(cy, V, F, keep, tessellation):
+                add(ids, ns, 'DETAIL_REBUILT', 'cylinder_' + str(cy['id']),
+                    snapshot['materials'][cy['faces'][0]])
+            continue
         rows = grids[cy['id']]
         frame = np.array(cy['frame'])
         origin = np.array(cy['origin'])
@@ -1288,6 +1443,10 @@ def reconstruct(
             'retained_feature',
             snapshot['materials'][fi],
         )
+    if any(cy.get('shared_profile') for cy in CY):
+        from .shared_profiles import blend_seam_normals
+
+        blend_seam_normals(CY, outfaces, outnormals, tags)
     # Propagate annulus edge subdivisions into every incident wall. Explicit
     # constrained triangles avoid T-junctions and collinear n-gon tessellation.
     original_count = len(outfaces)
@@ -1337,6 +1496,15 @@ def reconstruct(
             patch['new_faces'] = [i for i, t in enumerate(tags) if t == 'plane_' + str(patch['id'])]
         for patch in transitions:
             patch['new_faces'] = [i for i, t in enumerate(tags) if t == 'transition_' + str(patch['patch'])]
+    # An untouched wall that borders a support ring stays protected: the ring
+    # validation needs a wall role there, and it is not a plane to merge.
+    ring_edges = {frozenset(e) for p in perimeters for e in zip(p['hole'], p['hole'][1:] + p['hole'][:1])}
+    for group in promoted:
+        if any(frozenset(e) in ring_edges for k in group
+               for e in zip(outfaces[k], outfaces[k][1:] + outfaces[k][:1])):
+            for k in group:
+                if roles[k] == 'BACKGROUND_PLANE':
+                    roles[k] = 'PROTECTED_OTHER'
     # --- Phase 6: finalize and verify the candidate
     used = sorted({i for f in outfaces for i in f})
     remap = {i: k for k, i in enumerate(used)}
@@ -1403,6 +1571,11 @@ def reconstruct(
                 )
             )
     result['topology'] = topology(result['faces'])
+    shared = [cy for cy in CY if cy.get('shared_profile')]
+    if shared:
+        result['shared_profiles'] = [
+            dict(id=cy['id'], **cy['shared_profile']) for cy in shared
+        ]
     result['hole_deviation_regions'] = [
         {key: cy[key] for key in ('frame', 'origin', 'center', 'radius', 'lo', 'hi', 'hole_deviation_m')}
         for cy in CY

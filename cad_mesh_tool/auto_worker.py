@@ -1,5 +1,6 @@
 """One external process per object; solids and immutable variants run sequentially."""
 import hashlib
+import math
 import json
 import os
 import pickle
@@ -15,7 +16,7 @@ import bpy
 import numpy as np
 from cad_mesh_tool.api import code_hash
 from cad_mesh_tool.artifacts import publish_json
-from cad_mesh_tool.auto_policy import variants, fallback_variant, winner, solid_order, objective_name
+from cad_mesh_tool.auto_policy import variants, fallback_variant, fast_complete, winner, solid_order, objective_name
 from cad_mesh_tool.geometry import topology
 from cad_mesh_tool.operations import decision
 from cad_mesh_tool.processes import kill as kill_process, spawn_options
@@ -69,7 +70,7 @@ def select_winner(item, objective='LIGHTWEIGHT'):
                      if objective == 'EDITABLE' else
                      'Lowest final triangle count among validated variants; ties prefer more reduced and reconstructed regions. ')
         item['reason'] = (criterion
-                          + ('Support loops omitted to minimize polygons. ' if best['variant'] != 'full_loops' else 'Support loops retained. ')
+                          + ('Support loops retained. ' if best['loops'] else 'No support loops in this result. ')
                           + f"{best['accepted']}/{best['detected']} regions reconstructed; {best['reduced']} reduced; "
                           + f"{len(best['untreated'])} retained; {best['loops']} loops.")
     else:
@@ -79,32 +80,78 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
     started = time.perf_counter()
     item = dict(component_index=index, status='FAIL', trials=[], winner=None)
     objective = objective_name(profile.get('auto_objective'))
+    fast = profile.get('auto_search', 'THOROUGH') == 'FAST'
+    item['search'] = 'FAST' if fast else 'THOROUGH'
     body = extract_component(source, partition['faces'], partition['reversed_faces'])
     counts = topology(body['faces'])
+    repair = None
+    if profile.get('source_repair') and any(counts[k] for k in ('boundary', 'nonmanifold', 'winding', 'duplicates')):
+        from cad_mesh_tool.open_repair import repair_open_solid
+
+        try:
+            body, repair = repair_open_solid(body)
+        except ValueError as error:
+            item['source_repair'] = dict(refused=str(error))
+        else:
+            item['source_repair'] = repair
+            item['source_topology'] = counts
+            # Every variant reports the repair and is never PASS on its own.
+            profile = dict(profile, source_repair_report=repair)
+            counts = topology(body['faces'])
     item['topology'] = counts
     item['guarded'] = bool(counts['nonmanifold'])
     if any(counts[k] for k in ('boundary', 'winding', 'duplicates')):
         item['reason'] = 'Source solid has open boundaries, winding errors or duplicate faces.'
+        if len(body['faces']) < 4:
+            item['reason'] = (f"Open fragment of {len(body['faces'])} face(s), not a solid; "
+                              'it stays unchanged in the source.')
+        if 'refused' in item.get('source_repair', {}):
+            item['reason'] += f" Repair refused: {item['source_repair']['refused']}."
         return item
     # One detection pass per solid. Every variant receives the same immutable
     # source text and verifies the prepared plan against its digest.
     body_text = json.dumps(body)
+    if 'auto_reduction' in profile:
+        # Discovery needs a provisional tolerance above its cylinder-fit
+        # residuals. The relative planner replaces all targets before use.
+        profile = dict(profile, epsilon_m=0.0004, hole_detail_factor=1., hole_epsilon_mm=0.)
     prepared = prepare_source(json.loads(body_text), profile)
     hits = prepared['source_intersections']
     item['source_intersections'] = hits
     if hits['intersections']:
         item['reason'] = f"Source solid has {len(hits['intersections'])} intersecting triangle pairs."
+        if repair is not None:
+            item['reason'] += ' (after source repair)'
         return item
+    if 'auto_reduction' in profile:
+        plan = prepared['discovery']
+        if not plan['features'] and profile.get('revolved_profiles'):
+            from cad_mesh_tool.auto_policy import angular_step
+
+            diagonal = float(np.linalg.norm(np.ptp(body['vertices'], axis=0)))
+            plan['auto_envelope_m'] = max(1e-6, diagonal * math.sin(angular_step(profile['auto_reduction']) / 4) ** 2)
+        profile['epsilon_m'] = plan['auto_envelope_m']
+        item.update(auto_reduction=profile['auto_reduction'], epsilon_m=profile['epsilon_m'])
     prepared.update(source_sha256=source_digest(body_text),
-                    profile={k: profile.get(k) for k in ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm')})
+                    profile={k: profile.get(k) for k in ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm', 'auto_reduction')})
     features = prepared['discovery']['features']
     item['detected'] = len(features)
     choices = [(order,)+choice for order, choice in enumerate(variants(features))]
     pending = list(choices)
+    if fast and objective == 'EDITABLE':
+        pending.sort(key=lambda c: c[1] == 'full')
     children = {}
     fallback_checked = False
     prepared_path = None
     body_root = root/f'solid_{index:04d}'
+
+    def choose_winner():
+        select_winner(item, objective)
+        if repair is not None:
+            # Also in every progress checkpoint, so an interrupted run says so.
+            from cad_mesh_tool.open_repair import describe
+
+            item['reason'] = describe(repair) + ' ' + item['reason']
 
     def prepare_directory(order, label, operations, preserve, extra=None):
         directory = body_root/label
@@ -121,6 +168,7 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
         return directory
 
     def finish(order, label, operations, preserve, directory, error=None, stage=None, trace=None):
+        nonlocal fallback_checked
         trial = dict(variant=label, order=order, path=str(directory.relative_to(root)), status='FAIL')
         try:
             if error is not None:raise ValueError(error)
@@ -131,11 +179,14 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
             plan = read(directory/'plan.json')['features']
             skipped = {s['feature'] for s in manifest['skipped_features']}
             untreated = [f['id'] for f in plan if f['id'] in skipped or
-                         decision(f['category'], operations, preserve) != 'REBUILD']
+                         (f['category'] != 'rectangular_hole' and
+                          decision(f['category'], operations, preserve) != 'REBUILD')]
             accepted = len(plan)-len(untreated)
             # User-protected features are intentionally untreated, not a finding.
             intended = set(manifest.get('user_protected_features', ()))
-            partial = manifest['partial'] or any(f not in intended for f in untreated)
+            # A repaired source is never PASS: the cap or weld is not authored.
+            partial = (manifest['partial'] or any(f not in intended for f in untreated)
+                       or repair is not None)
             trial.update(status='REVIEW' if partial else 'PASS', triangles=manifest['final']['t'],
                          before=manifest['before']['t'], reduced=manifest['operation_results']['curves_reduced'],
                          accepted=accepted, detected=len(plan), skipped=len(skipped),
@@ -151,7 +202,13 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
         # Completion order varies with parallel variants; ranking and reports
         # use the deterministic variant order.
         item['trials'].sort(key=lambda value: value['order'])
-        select_winner(item, objective)
+        if fast and pending and fast_complete(trial, objective):
+            # Only drop work that has not started yet. An already running
+            # alternative can finish on a spare slot and compete as usual.
+            item['omitted_variants'] = [c[1] for c in pending]
+            pending.clear()
+            fallback_checked = True
+        choose_winner()
         item['seconds'] = time.perf_counter()-started
         if checkpoint is not None:
             checkpoint(item)
@@ -278,7 +335,9 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
             pending.append(choice)
     finally:
         stop_children()
-    select_winner(item, objective)
+    choose_winner()
+    if item.get('omitted_variants'):
+        item['reason'] += ' Fast search omitted ' + ', '.join(item['omitted_variants']) + '.'
     item['seconds'] = time.perf_counter()-started
     return item
 

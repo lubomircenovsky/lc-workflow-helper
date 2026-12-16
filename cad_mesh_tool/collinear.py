@@ -70,9 +70,16 @@ def _area(points, normal):
 
 
 def _clean(points, triangles, normal, area):
+    from .validate import SLIVER_RATIO, quality
+
     if not len(triangles):
         return False
-    xyz = points[np.asarray(triangles, dtype=int)]
+    indices = np.asarray(triangles, dtype=int)
+    # Try CDT locally before a bad ear can invalidate the entire cleanup.
+    ratios, _ = quality(points, indices)
+    if np.any(ratios > SLIVER_RATIO):
+        return False
+    xyz = points[indices]
     cross = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
     if np.any(cross @ normal <= 2e-16):
         return False

@@ -1,4 +1,4 @@
-"""Select Problem Areas: stored intersections and open topology in Edit Mode.
+"""Select/Mark Problem Areas: stored intersections and open topology, manual and Auto runs.
 
 blender --background --factory-startup --python tests/blender_cad_problem_select.py
 """
@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import LC_workflow_addon as addon
 from LC_workflow_addon.cad_mesh_tool.mesh_io import capture, fingerprint
+from cad_mesh_tool.solids import extract_component
 from cad_mesh_tool.worker import source_intersections_report
 
 
@@ -75,6 +76,32 @@ try:
         (run / 'validation_source.json').unlink()
         assert bpy.ops.lcw.cad_select_problems(result_index=index) == {'CANCELLED'}
 
+    # Auto: pairs index the solid's own triangles; one solid holds cubes A and B.
+    with tempfile.TemporaryDirectory() as directory:
+        run = Path(directory)
+        near = sorted(set(range(len(obj.data.polygons))) - far_cube)
+        body = extract_component(source, near)
+        auto_report = source_intersections_report(body)
+        manifest = dict(source_hash=fingerprint(obj), partitions=[{'faces': sorted(far_cube)}, {'faces': near}],
+                        bodies=[dict(component_index=1, winner=None, source_intersections=auto_report)])
+        (run / 'source.json').write_text(json.dumps(source), encoding='utf-8')
+        (run / 'auto_manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        index = add_result(state, obj, 'source_geometry', str(run))
+        row = state.results[index]
+        row.execution_mode, row.auto_run_dir, row.component_index = 'AUTO', str(run), 1
+        assert bpy.ops.lcw.cad_select_problems(result_index=index) == {'FINISHED'}
+        assert selected_faces(obj) == expected, (selected_faces(obj), expected)
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Vertex Group: vertices of exactly those faces; geometry and fingerprint unchanged.
+        before = fingerprint(obj)
+        assert bpy.ops.lcw.cad_mark_problems(result_index=index) == {'FINISHED'}
+        group = obj.vertex_groups['CAD_Problem_Intersections']
+        members = sorted(v.index for v in obj.data.vertices if any(g.group == group.index for g in v.groups))
+        assert members == sorted({v for f in expected for v in obj.data.polygons[f].vertices}), members
+        assert fingerprint(obj) == before, 'marking must not change the fingerprint'
+        bpy.ops.object.mode_set(mode='OBJECT')
+
     # Open topology: a cube without one face has four boundary edges.
     bpy.ops.object.mode_set(mode='OBJECT')
     bpy.ops.mesh.primitive_cube_add(location=(0, 20, 0))
@@ -90,10 +117,25 @@ try:
     bm = bmesh.from_edit_mesh(open_cube.data)
     assert sum(edge.select for edge in bm.edges) == 4
     bpy.ops.object.mode_set(mode='OBJECT')
+    # The batch dialog marks every markable row from first_row and replaces older marks.
+    open_cube.vertex_groups.new(name='CAD_Problem_OpenEdges').add(list(range(8)), 1.0, 'REPLACE')
+    assert bpy.ops.lcw.cad_mark_problems(first_row=index) == {'FINISHED'}
+    group = open_cube.vertex_groups['CAD_Problem_OpenEdges']
+    members = [v.index for v in open_cube.data.vertices if any(g.group == group.index for g in v.groups)]
+    assert len(members) == 4, members
+
+    # A preflight failure without open edges (e.g. a modifier) keeps existing marks.
+    bpy.ops.mesh.primitive_cube_add(location=(9, 0, 0))
+    closed_cube = bpy.context.object
+    closed_cube.vertex_groups.new(name='CAD_Problem_OpenEdges').add([0, 1], 1.0, 'REPLACE')
+    index = add_result(state, closed_cube, 'preflight')
+    assert bpy.ops.lcw.cad_mark_problems(first_row=index) == {'CANCELLED'}
+    assert sum(1 for v in closed_cube.data.vertices if v.groups) == 2
 
     # Rows without a selectable cause are refused.
     index = add_result(state, open_cube, 'worker')
     assert bpy.ops.lcw.cad_select_problems(result_index=index) == {'CANCELLED'}
+    assert bpy.ops.lcw.cad_mark_problems(result_index=index) == {'CANCELLED'}
     print('PASS blender_cad_problem_select')
 finally:
     addon.unregister()

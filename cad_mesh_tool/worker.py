@@ -62,10 +62,24 @@ def validated_candidate(
     validation_source=None,
     locked_faces=(),
     locked_cycles=(),
+    cache=None,
 ):
     if timings is None:
         timings = {}
     from cad_mesh_tool.segment_backoff import relax_near_distance_failure
+
+    if (profile.get('revolved_profiles') and not features and protection is None and not locked_faces
+            and not profile.get('preserve_curve_segmentation')):
+        from cad_mesh_tool.revolved import simplify
+
+        proposal = simplify(source, profile['epsilon_m'], profile.get('auto_reduction'))
+        if proposal:
+            try:
+                return _validated_candidate_once(
+                    source, features, operations, profile, protection, timings,
+                    validation_source=validation_source, cache=cache, proposal=proposal)
+            except GeometricConflict as error:
+                timings['revolved_rejected'] = str(error)
 
     features = [dict(feature) for feature in features]
     backoffs = []
@@ -84,6 +98,7 @@ def validated_candidate(
                 validation_source=validation_source,
                 locked_faces=locked_faces,
                 locked_cycles=locked_cycles,
+                cache=cache,
             )
         except ValueError as error:
             validation = getattr(error, 'candidate_validation', None)
@@ -124,9 +139,11 @@ def _validated_candidate_once(
     validation_source=None,
     locked_faces=(),
     locked_cycles=(),
+    cache=None,
+    proposal=None,
 ):
     phase = time.perf_counter()
-    candidate = reconstruct(
+    candidate = proposal or reconstruct(
         source,
         features,
         operations,
@@ -149,12 +166,13 @@ def _validated_candidate_once(
             candidate['perimeters'],
             profile['epsilon_m'],
             profile['sample_count'],
-            require_reduction=False,
+            require_reduction=proposal is not None,
             protection=protection,
             source_to_output=candidate['source_to_candidate'],
             timings=timings,
             hole_deviation_regions=candidate.get('hole_deviation_regions', ()),
             locked_cycles=locked_cycles,
+            cache=cache,
         )
         if not all(validation['checks'].values()):
             error = GeometricConflict('Checkpoint validation failed: ' + str(validation['checks']))
@@ -228,13 +246,18 @@ def source_intersections_report(source):
 
 def discover_features(source, profile):
     print('DISCOVER', flush=True)
-    return discover(
+    plan = discover(
         source['vertices'],
         source['faces'],
         profile['epsilon_m'],
         profile.get('hole_detail_factor', 1.0),
         (profile.get('hole_epsilon_mm', 0.0) / 1000) or None,
     )
+    if 'auto_reduction' in profile:
+        from cad_mesh_tool.auto_policy import apply_curve_reduction
+
+        plan['auto_envelope_m'] = apply_curve_reduction(plan['features'], profile['auto_reduction'])
+    return plan
 
 
 def prepare_source(source, profile):
@@ -287,7 +310,7 @@ def main(root, state=None, prepared=None):
         with open(profile['prepared_path'], 'rb') as stream:
             prepared = pickle.load(stream)
     if prepared is not None:
-        detection_keys = ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm')
+        detection_keys = ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm', 'auto_reduction')
         if prepared.get('source_sha256') != source_digest(source_text) or any(
             prepared.get('profile', {}).get(k) != profile.get(k) for k in detection_keys
         ):
@@ -318,6 +341,8 @@ def main(root, state=None, prepared=None):
     write(root, 'source_repair.json', source_repair)
     state['stage'] = 'discover'
     discovery = prepared['discovery'] if prepared is not None else discover_features(source, profile)
+    if 'auto_envelope_m' in discovery:
+        profile['epsilon_m'] = discovery['auto_envelope_m']
     discover_seconds = time.time() - start
     protection = (
         nonmanifold_protection(source, discovery['features']) if profile.get('preserve_nonmanifold') else None
@@ -343,6 +368,7 @@ def main(root, state=None, prepared=None):
     print('RECONSTRUCT', len(discovery['features']), operations, flush=True)
     attempts = 0
     attempt_timings = []
+    validation_cache = {}
 
     def attempt(features):
         nonlocal attempts
@@ -364,6 +390,7 @@ def main(root, state=None, prepared=None):
                 validation_source=original_source,
                 locked_faces=locked,
                 locked_cycles=locked_cycles,
+                cache=validation_cache,
             )
         except Exception as error:
             timing['error'] = str(error)
@@ -398,6 +425,7 @@ def main(root, state=None, prepared=None):
                 validation_source=original_source,
                 locked_faces=locked,
                 locked_cycles=locked_cycles,
+                cache=validation_cache,
             )
         except Exception as error:
             timing['error'] = str(error)
@@ -407,18 +435,26 @@ def main(root, state=None, prepared=None):
             attempt_timings.append(timing)
             write(root, 'recovery_trace.json', attempt_timings)
 
+    from cad_mesh_tool.shared_profiles import shared_plans
+
     (candidate, mesh, origin, validation), skipped, recovery_attempts = recover(
         discovery['features'],
         operations,
         attempt,
         dispose,
         screen_attempt=screen_attempt,
+        plan_profiles=lambda fs: shared_plans(source, fs, profile['epsilon_m']),
         preserve_curve_segmentation=preserve_curve_segmentation,
     )
     for item in skipped:
         if item.get('detected_not_reconstructed'):
             feature = next(f for f in discovery['features'] if f['id'] == item['feature'])
-            candidate.setdefault('review_features', []).append(
+            # Replace the provisional entry of a bend deferred during recovery.
+            candidate['review_features'] = [
+                row for row in candidate.get('review_features', [])
+                if not (row.get('group') == 'CAD_Skipped' and row.get('id') == feature['id'])
+            ]
+            candidate['review_features'].append(
                 dict(
                     id=feature['id'],
                     category=feature['category'],
@@ -483,9 +519,12 @@ def main(root, state=None, prepared=None):
             source_to_output=[proposed_remap[i] if i >= 0 else -1 for i in candidate['source_to_candidate']],
             hole_deviation_regions=candidate.get('hole_deviation_regions', ()),
             locked_cycles=locked_cycles,
+            cache=validation_cache,
         )
         if not all(checked['checks'].values()):
             raise StageRejected(f'{name} validation failed: {checked["checks"]}')
+        if checked['sliver_count'] > validation_final['sliver_count']:
+            raise StageRejected(f'{name} introduced extremely thin triangles')
         return checked, proposed_perimeters
 
     if operations['background_cleanup']:
@@ -582,7 +621,8 @@ def main(root, state=None, prepared=None):
     # An independent subset is already a new result relative to its parent.
     # Keep clean partitioned solids even when no contour needed reconstruction.
     separated_solid = profile.get('component_index') is not None and bool(source.get('source_face_ids'))
-    if not separated_solid and not changed_from_source(original_source, final, origin):
+    if (not separated_solid and not original_source.get('exact_seams')
+            and not changed_from_source(original_source, final, origin)):
         raise ValueError('No selected operation produced a validated geometry change')
     state.update(mesh=final, candidate_to_final=remap, stage='final_validated')
     protected_marked = {}
@@ -603,7 +643,10 @@ def main(root, state=None, prepared=None):
     write(root, 'validation_final.json', validation_final)
     write(root, 'cleanup.json', cleanup_report)
     write(root, 'collinear.json', collinear_report)
-    write(root, 'vertex_map.json', vertex_maps(candidate, remap))
+    maps = vertex_maps(candidate, remap)
+    if 'source_vertex_groups' in source:
+        maps['source_vertex_groups'] = source['source_vertex_groups']
+    write(root, 'vertex_map.json', maps)
     scale = profile['unit_scale']
     objects = []
     result_matrix_world = Matrix.Translation(origin / scale) @ Matrix.Scale(1 / scale, 4)
@@ -622,6 +665,32 @@ def main(root, state=None, prepared=None):
     review_skips = [item for item in skipped if item['reason'] != SKIP_REASON]
     # Authored sharp edges are informational: shading is usually re-authored
     # (e.g. Set Sharp by Angle). A changed sharp edge alone is not REVIEW.
+    if validation_final['sliver_count']:
+        stage_fallbacks.append(
+            dict(
+                stage='Final triangulation',
+                reason='Extremely thin triangles in the final mesh',
+                message=f"{validation_final['sliver_count']} thin triangle(s). See validation_final.json.",
+            )
+        )
+    for item in candidate.get('review_features', []):
+        if item.get('requires_review'):
+            stage_fallbacks.append(
+                dict(
+                    stage='Shared rim vertices',
+                    reason=item['reason'],
+                    message=f"Feature {item['id']}: {item['avoided_displacement_m'] * 1000:.2f} mm "
+                    'from its analytic position.',
+                    notice=True,
+                )
+            )
+    if profile.get('source_repair_report'):
+        from cad_mesh_tool.open_repair import describe
+
+        stage_fallbacks.append(
+            dict(stage='Source repair', reason='Source was repaired before reconstruction',
+                 message=describe(profile['source_repair_report']), notice=True)
+        )
     partial = bool(protection or review_skips or stage_fallbacks)
     skipped_ids = {item['feature'] for item in skipped}
     actual_segments = {item['id']: item['actual'] for item in candidate.get('actual_feature_segments', [])}
@@ -653,16 +722,19 @@ def main(root, state=None, prepared=None):
         == 'circular_hole'
     ]
     created_loops = sum(
-        p.get('kind') == 'circular' and p.get('layout') != 'direct_join' for p in candidate['perimeters']
+        p.get('layout') != 'direct_join' for p in candidate['perimeters']
     )
     direct_joins = sum(
-        p.get('kind') == 'circular' and p.get('layout') == 'direct_join' for p in candidate['perimeters']
+        p.get('layout') == 'direct_join' for p in candidate['perimeters']
     )
     operation_results = dict(
         circular_holes_detected=sum(
             feature['category'] == 'circular_hole' for feature in discovery['features']
         ),
         perimeter_loops_created=created_loops,
+        perimeter_clearances_mm=[p['clearance_m'] * 1000 for p in final_perimeters
+                                 if p.get('clearance_m') is not None],
+        perimeter_clearances_reduced=sum('requested_clearance_m' in p for p in final_perimeters),
         perimeter_direct_joins=direct_joins,
         perimeter_skipped=len(circular_skips) if operations['perimeter_loops'] else 0,
         perimeter_not_attempted=(
@@ -686,7 +758,10 @@ def main(root, state=None, prepared=None):
         coverage_status='REQUIRES_REVIEW',
         partial=partial,
         source_repair=source_repair,
+        exact_seams=source.get('exact_seams'),
         actual_feature_segments=candidate.get('actual_feature_segments', []),
+        shared_profiles=candidate.get('shared_profiles', []),
+        revolved=candidate.get('revolved'),
         segment_backoffs=candidate.get('segment_backoffs', []),
         reversed_source_interface_faces=source.get('reversed_source_faces', []),
         preserved_source_nonmanifold=protection,
@@ -695,6 +770,7 @@ def main(root, state=None, prepared=None):
         stage_fallbacks=stage_fallbacks,
         preserve_curve_segmentation=preserve_curve_segmentation,
         perimeter_clearance_mm=profile.get('perimeter_clearance_mm', 0.0),
+        auto_reduction=profile.get('auto_reduction'),
         hole_detail_factor=profile.get('hole_detail_factor', 1.0),
         hole_epsilon_mm=profile.get('hole_epsilon_mm', 0.0),
         hole_segment_targets=[
@@ -732,12 +808,12 @@ def main(root, state=None, prepared=None):
         elapsed_seconds=time.time() - start,
         straight_wall_patches=len(wall_report['merged_patches']),
         straight_wall_faces_removed=wall_report['removed_faces'],
-        sparse_perimeters=sum(p.get('layout') == 'straight_strips' for p in candidate['perimeters']),
+        sparse_perimeters=sum(p.get('layout') in {'straight_strips', 'parallel_strips'} for p in candidate['perimeters']),
         direct_join_perimeters=sum(p.get('layout') == 'direct_join' for p in candidate['perimeters']),
         compound_perimeters_dense=[
             i
             for i, p in enumerate(candidate['perimeters'])
-            if p.get('kind') == 'compound' and p.get('layout') != 'straight_strips'
+            if p.get('kind') == 'compound' and p.get('layout') == 'triangulated'
         ],
         review_groups=review_groups,
         timings=dict(
@@ -801,12 +877,39 @@ def main(root, state=None, prepared=None):
         f"Validated reconstruction attempts: {recovery_attempts}.",
         '',
     ]
+    if 'auto_reduction' in profile:
+        lines = [line for line in lines if not line.startswith('Hole detail factor:')]
+        lines.append(f"Curve reduction: {profile['auto_reduction']:g}/100. "
+                     f"Body deviation limit {profile['epsilon_m'] * 1000:.4f} mm. "
+                     "Per-hole limits and segment targets are in plan.json.")
+    if source.get('exact_seams'):
+        lines.append(f"Rejoined {source['exact_seams']['merged_vertices']} split vertices "
+                     "on exactly matching boundary edges of the working copy.")
+    if validation_final.get('inherited_sliver_count'):
+        lines.append(f"{validation_final['inherited_sliver_count']} extremely thin source triangle(s) "
+                     "kept unchanged; not counted as a reconstruction finding.")
+    shared = manifest['shared_profiles']
+    if manifest['revolved']:
+        rev = manifest['revolved']
+        lines.append(f"Revolved solid ({rev['kind']}), {rev['rings']} rings, "
+                     f"{rev['before']} to {rev['actual']} angular samples per ring.")
+    if shared:
+        groups = {item['group'] for item in shared}
+        toroidal = sum(item['surface']['kind'] == 'toroidal' for item in shared)
+        removed = {v for item in shared for v in item['drop']}
+        lines.append(f"Shared profiles across {len(groups)} groups, {len(shared)} strips "
+                     f"({toroidal} toroidal), {len(removed)} distinct interior vertices removed.")
     reduced = [p for p in final_perimeters if p.get('requested_clearance_m') is not None]
     if reduced:
         lines.append(
             f"Auto reduced the support clearance for {len(reduced)} hole(s) where the requested "
             f"{reduced[0]['requested_clearance_m']*1000:.2f} mm did not fit; all placement and quality checks applied."
         )
+    compound = [p['clearance_m'] * 1000 for p in final_perimeters
+                if p['kind'] == 'compound' and p.get('clearance_m') is not None]
+    if compound:
+        lines.append(f"Non-circular support clearance: {min(compound):.2f}-{max(compound):.2f} mm "
+                     f"({len(compound)} loops).")
     if manifest['circular_perimeter_clearances_mm']:
         used = manifest['circular_perimeter_clearances_mm']
         lines.append(f"Selected circular perimeter clearance (nominal): {min(used):.2f}-{max(used):.2f} mm.")
@@ -850,6 +953,10 @@ def main(root, state=None, prepared=None):
             'Review its CAD_Skipped vertex group.'
         )
     for item in stage_fallbacks:
+        if item.get('notice'):
+            # Applied, but needs a visual check; not a skipped step.
+            lines.append(f"- {item['stage']}: {item['message']} Review this before use.")
+            continue
         lines.append(
             f"- {item['stage']} was not applied: {item['message']} The last validated mesh was kept."
         )

@@ -15,14 +15,28 @@ ROLES = [
 ]
 
 
+def source_geometry(obj):
+    """Use exactly the same local-coordinate seam test for preflight and capture."""
+    from .seams import exact_seams
+
+    faces = [list(poly.vertices) for poly in obj.data.polygons]
+    vertices = [list(v.co) for v in obj.data.vertices]
+    seams = exact_seams(vertices, faces)
+    return vertices, faces, seams
+
+
 def source_topology(obj):
     from .geometry import topology
 
-    return topology([list(poly.vertices) for poly in obj.data.polygons])
+    _, faces, seams = source_geometry(obj)
+    return topology(seams['faces'] if seams else faces)
 
 
 def topology_problem(obj, preserve_nonmanifold=False):
-    counts = source_topology(obj)
+    return _topology_problem(obj, source_topology(obj), preserve_nonmanifold)
+
+
+def _topology_problem(obj, counts, preserve_nonmanifold):
     blocked = (
         ('boundary', 'winding', 'duplicates')
         if preserve_nonmanifold
@@ -64,17 +78,20 @@ def capture(obj, preserve_nonmanifold=False, check_topology=True):
         raise ValueError('Requires a mesh without unevaluated modifiers')
     if bpy.context.mode != 'OBJECT':
         raise ValueError('Object mode required')
-    problem = topology_problem(obj, preserve_nonmanifold=preserve_nonmanifold)
-    if problem and check_topology:
-        raise ValueError(problem)
+    local, faces, seams = source_geometry(obj)
+    if check_topology and not seams:
+        from .geometry import topology
+
+        problem = _topology_problem(obj, topology(faces), preserve_nonmanifold)
+        if problem:
+            raise ValueError(problem)
     obj.data.calc_loop_triangles()
     scale = bpy.context.scene.unit_settings.scale_length
     from .geometry import face_normals
 
     m = np.array(obj.matrix_world, dtype=float)
-    v = np.array([v.co[:] for v in obj.data.vertices])
+    v = np.array(local)
     world = (v @ m[:3, :3].T + m[:3, 3]) * scale
-    faces = [list(p.vertices) for p in obj.data.polygons]
     # Authored split normals are not a geometric constraint for reconstruction.
     geometric = face_normals(world, faces)
     n = [normal.tolist() for normal, face in zip(geometric, faces) for _ in face]
@@ -129,8 +146,9 @@ def capture(obj, preserve_nonmanifold=False, check_topology=True):
             triangle_polygons = [fi for tri, fi in kept]
     role = obj.data.attributes.get('cad_role')
     from .protected import faces_from_mesh
+    from .seams import stitch_snapshot
 
-    return dict(
+    snapshot = dict(
         name=obj.name,
         source_hash=fingerprint(obj),
         unit_scale=scale,
@@ -150,6 +168,7 @@ def capture(obj, preserve_nonmanifold=False, check_topology=True):
         ),
         user_protected_faces=faces_from_mesh(obj.data),
     )
+    return stitch_snapshot(snapshot, seams)
 
 
 def make_mesh(candidate, name):
@@ -249,13 +268,19 @@ def cleanup(mesh):
     # retriangulate only the offending background polygons with constrained CDT.
     result.calc_loop_triangles()
     vv = np.array([v.co[:] for v in result.vertices])
+    from .validate import quality, SLIVER_RATIO
+
     bad_polys = set()
-    for tri in result.loop_triangles:
+    ratios, _ = quality(vv, np.array([t.vertices[:] for t in result.loop_triangles]))
+    for tri, ratio in zip(result.loop_triangles, ratios):
         p = vv[list(tri.vertices)]
         cross = np.cross(p[1] - p[0], p[2] - p[0])
         poly = result.polygons[tri.polygon_index]
-        if np.linalg.norm(cross) <= 2e-16 or cross @ np.array(poly.normal) <= 0:
-            if result.attributes['cad_role'].data[poly.index].value != ROLES.index('BACKGROUND_PLANE'):
+        background = result.attributes['cad_role'].data[poly.index].value == ROLES.index('BACKGROUND_PLANE')
+        if background and len(poly.vertices) > 3 and ratio > SLIVER_RATIO:
+            bad_polys.add(poly.index)
+        elif np.linalg.norm(cross) <= 2e-16 or cross @ np.array(poly.normal) <= 0:
+            if not background:
                 bpy.data.meshes.remove(result)
                 raise StageRejected('Invalid triangulation in protected detail')
             bad_polys.add(poly.index)
