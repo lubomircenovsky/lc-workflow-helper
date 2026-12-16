@@ -1,6 +1,6 @@
-"""Select the source geometry that blocked a CAD result, for manual repair.
+"""Select or mark the source geometry that blocked a CAD result, for manual repair.
 
-Only selection changes; the mesh itself is never modified.
+Only selection or vertex groups change; the mesh geometry is never modified.
 """
 from __future__ import annotations
 
@@ -12,9 +12,10 @@ from ..cad_mesh_tool.mesh_io import fingerprint
 from . import problem_faces
 
 # Result stages whose cause can be shown on the source mesh.
-INTERSECTION_STAGE = "source_geometry"
-TOPOLOGY_STAGE = "preflight"
+INTERSECTION_STAGE = problem_faces.INTERSECTION_STAGE
+TOPOLOGY_STAGE = problem_faces.TOPOLOGY_STAGE
 SELECTABLE_STAGES = {INTERSECTION_STAGE, TOPOLOGY_STAGE}
+GROUPS = {INTERSECTION_STAGE: "CAD_Problem_Intersections", TOPOLOGY_STAGE: "CAD_Problem_OpenEdges"}
 
 
 def can_select(item) -> bool:
@@ -22,6 +23,44 @@ def can_select(item) -> bool:
     if item.status != "FAIL" or item.source is None or item.stage not in SELECTABLE_STAGES:
         return False
     return item.stage == TOPOLOGY_STAGE or not item.files_deleted
+
+
+def _load_intersections(item):
+    if item.execution_mode == "AUTO":
+        return problem_faces.load_auto_intersections(item.auto_run_dir, item.component_index)
+    return problem_faces.load_intersections(item.run_dir)
+
+
+def _intersection_polygons(item, source) -> tuple[list[int], int]:
+    """Stored polygon indices, checked against the current source (Object Mode data)."""
+    source_hash, polygons, pairs = _load_intersections(item)
+    if fingerprint(source) != source_hash:
+        raise ValueError("Source changed since this run; reconstruct again to refresh the problem areas")
+    if not polygons or polygons[-1] >= len(source.data.polygons):
+        raise ValueError("Stored problem faces do not match the source mesh")
+    return polygons, pairs
+
+
+def problem_vertices(item, source) -> list[int]:
+    """Vertex indices of the problem area; the source must be in Object Mode."""
+    mesh = source.data
+    if item.stage == INTERSECTION_STAGE:
+        polygons, _pairs = _intersection_polygons(item, source)
+        return sorted({index for polygon in polygons for index in mesh.polygons[polygon].vertices})
+    # Same edges as Select Non-Manifold in _select_topology; shortcut: loose and
+    # bow-tie vertices are not marked, add them if a source ever fails on them alone.
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        marked = set()
+        for edge in bm.edges:
+            faces = len(edge.link_faces)
+            if (faces < 2 or (faces == 2 and not edge.is_contiguous)
+                    or (faces > 2 and not item.preserve_nonmanifold)):
+                marked.update(vert.index for vert in edge.verts)
+        return sorted(marked)
+    finally:
+        bm.free()
 
 
 def _enter_edit_mode(context, obj) -> None:
@@ -69,18 +108,12 @@ class LCW_OT_cad_select_problems(bpy.types.Operator):
         return self._select_topology(context, item, source)
 
     def _select_intersections(self, context, item, source):
-        try:
-            source_hash, polygons, pairs = problem_faces.load_intersections(item.run_dir)
-        except (OSError, ValueError, KeyError) as error:
-            self.report({"WARNING"}, f"Cannot read problem areas: {error}")
-            return {"CANCELLED"}
         if context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
-        if fingerprint(source) != source_hash:
-            self.report({"WARNING"}, "Source changed since this run; reconstruct again to refresh the problem areas")
-            return {"CANCELLED"}
-        if not polygons or polygons[-1] >= len(source.data.polygons):
-            self.report({"WARNING"}, "Stored problem faces do not match the source mesh")
+        try:
+            polygons, pairs = _intersection_polygons(item, source)
+        except (OSError, ValueError, KeyError) as error:
+            self.report({"WARNING"}, f"Cannot read problem areas: {error}")
             return {"CANCELLED"}
         _enter_edit_mode(context, source)
         context.tool_settings.mesh_select_mode = (False, False, True)
@@ -115,4 +148,93 @@ class LCW_OT_cad_select_problems(bpy.types.Operator):
         return {"FINISHED"}
 
 
-CLASSES = (LCW_OT_cad_select_problems,)
+class LCW_OT_cad_mark_problems(bpy.types.Operator):
+    bl_idname = "lcw.cad_mark_problems"
+    bl_label = "Mark Problem Areas"
+    bl_description = (
+        "Assign the geometry that blocked failed results to vertex groups on each source "
+        "(CAD_Problem_Intersections, CAD_Problem_OpenEdges) for manual repair. The mesh itself is not changed"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    result_index: IntProperty(default=-1, options={"HIDDEN"})
+    first_row: IntProperty(default=0, options={"HIDDEN"})
+
+    def _rows(self, context):
+        rows = context.scene.lcw_cad_reconstruction.results
+        indices = [self.result_index] if self.result_index >= 0 else range(self.first_row, len(rows))
+        return [rows[i] for i in indices if 0 <= i < len(rows) and can_select(rows[i])]
+
+    def invoke(self, context, event):
+        if self.result_index >= 0:
+            return self.execute(context)
+        if not self._rows(context):
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(
+            self, width=460, title="Failed CAD Sources", confirm_text="Assign Vertex Groups")
+
+    def draw(self, context):
+        rows = self._rows(context)
+        col = self.layout.column()
+        col.label(text=f"{len(rows)} solid(s) were blocked by their source geometry:", icon="ERROR")
+        for item in rows[:6]:
+            col.label(text=f"{item.source_label or item.source.name}: {item.reason}")
+        if len(rows) > 6:
+            col.label(text=f"... and {len(rows) - 6} more")
+        col.separator()
+        col.label(text="Assign the blocking geometry to vertex groups for manual repair?")
+        col.label(text=", ".join(GROUPS.values()))
+
+    def execute(self, context):
+        rows = self._rows(context)
+        if not rows:
+            self.report({"WARNING"}, "No failed result has markable problem areas")
+            return {"CANCELLED"}
+        previous = context.object.mode if context.object and context.mode != "OBJECT" else None
+        if previous:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        marked, skipped = {}, []
+        for item in rows:
+            source = item.source
+            label = item.source_label or source.name
+            if source.type != "MESH" or not source.is_editable or not source.data.is_editable:
+                skipped.append(label)
+                continue
+            try:
+                vertices = problem_vertices(item, source)
+            except (OSError, ValueError, KeyError) as error:
+                skipped.append(f"{label} ({error})")
+                continue
+            if not vertices:
+                # Preflight also fails for modifiers or transforms; never clear marks for those.
+                skipped.append(f"{label} (no problem geometry found)")
+                continue
+            marked.setdefault((source, GROUPS[item.stage]), set()).update(vertices)
+        for (source, name), vertices in marked.items():
+            group = source.vertex_groups.get(name) or source.vertex_groups.new(name=name)
+            if self.result_index < 0:
+                # A finished batch replaces older marks; the per-result button adds to them.
+                group.remove(list(range(len(source.data.vertices))))
+            group.add(sorted(vertices), 1.0, "REPLACE")
+        if previous and context.object:
+            bpy.ops.object.mode_set(mode=previous)
+        sources = {source for source, _name in marked}
+        if skipped:
+            self.report({"WARNING"}, f"Marked {len(sources)} source(s); skipped: {'; '.join(skipped)[:300]}")
+        else:
+            self.report({"INFO"}, f"Marked problem areas on {len(sources)} source(s): {', '.join(sorted(s.name for s in sources))}")
+        return {"FINISHED"} if marked else {"CANCELLED"}
+
+
+def offer_marks(first_row: int) -> None:
+    """Ask once after a batch whether to mark the sources that blocked their results."""
+    rows = bpy.context.scene.lcw_cad_reconstruction.results
+    if bpy.app.background or not any(can_select(rows[i]) for i in range(first_row, len(rows))):
+        return
+    try:
+        bpy.ops.lcw.cad_mark_problems("INVOKE_DEFAULT", first_row=first_row)
+    except RuntimeError:
+        pass  # No window to show the dialog in; the per-result button remains.
+
+
+CLASSES = (LCW_OT_cad_select_problems, LCW_OT_cad_mark_problems)

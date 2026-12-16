@@ -22,7 +22,7 @@ class OperationTests(unittest.TestCase):
         calls=[]
         def attempt(selected):
             calls.append([(f['id'],f['decision']) for f in selected])
-            if any(f['id']==3 for f in selected):
+            if any(f['id']==3 and f['decision']=='REBUILD' for f in selected):
                 raise GeometricConflict('Conflicting shared analytic endpoint')
             return [f['id'] for f in selected if f['decision']=='REBUILD']
         result,skipped,count=recover(features,DEFAULTS,attempt,lambda _:None,max_attempts=4)
@@ -31,6 +31,32 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(count,2)
         self.assertEqual([r['feature'] for r in skipped],[3])
         self.assertTrue(skipped[0]['detected_not_reconstructed'])
+    def test_supplemental_group_is_split_after_partial_established_recovery(self):
+        features = [dict(id=0, category='circular_hole', faces=[0], vertices=[0, 1]),
+                    dict(id=1, category='circular_hole', faces=[1], vertices=[2, 3])]
+        features += [dict(id=i, category='concave_arc', faces=[i], vertices=[7 + i, 8 + i],
+                          measured_axis=True) for i in range(3, 7)]
+        seen = []
+
+        def attempt(selected):
+            choices = {f['id']: f['decision'] for f in selected}
+            rebuilt = {i for i, d in choices.items() if d == 'REBUILD'}
+            seen.append(choices)
+            if rebuilt & {1, 6}:
+                raise GeometricConflict('Transition contraction flips a face')
+            return rebuilt, None, None, {'after': {'t': 100 - len(rebuilt)}}
+
+        result, skipped, count = recover(features, DEFAULTS, attempt, lambda _result: None,
+                                         plan_profiles=lambda _features: {})
+        self.assertEqual(result[0], {0, 3, 4, 5})
+        self.assertEqual({row['feature'] for row in skipped}, {1, 6})
+        self.assertEqual(count, len(seen))
+        # The established feature skipped by the retry stays preserved.
+        self.assertTrue(all(c.get(1) == 'SKIP' for c in seen[1:] if c.get(3) == 'REBUILD'))
+        # Bends outside a batch are passed as preserved SKIP, never omitted.
+        for choices in seen:
+            if any(i in choices for i in range(3, 7)):
+                self.assertTrue(all(i in choices for i in range(3, 7)), choices)
 
     def test_supplemental_fallback_retains_disabled_and_forced_protection(self):
         features=FEATURES+[dict(id=3,category='outer_cylinder',faces=[3],
@@ -41,7 +67,7 @@ class OperationTests(unittest.TestCase):
                                 measured_axis=True)]
         def attempt(selected):
             choices={f['id']:f['decision'] for f in selected}
-            if 5 in choices:raise GeometricConflict('Conflicting shared analytic endpoint')
+            if choices.get(5)=='REBUILD':raise GeometricConflict('Conflicting shared analytic endpoint')
             self.assertEqual(choices[3],'DISABLED')
             self.assertEqual(choices[4],'SKIP')
             return choices
@@ -131,6 +157,26 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(result, (0,))
         self.assertEqual([row['feature'] for row in skipped], [1, 2])
         self.assertEqual(count, 3)
+
+    def test_batched_screening_reaches_every_feature_within_budget(self):
+        features = [dict(id=i, category='concave_arc', faces=[i], vertices=[2 * i, 2 * i + 1])
+                    for i in range(120)]
+        bad = {0, 51}
+        calls = []
+
+        def attempt(selected_features):
+            selected = {f['id'] for f in selected_features if f['decision'] == 'REBUILD'}
+            calls.append(len(selected))
+            if selected & bad:
+                raise GeometricConflict('synthetic conflict')
+            return tuple(sorted(selected))
+
+        result, skipped, count = recover(features, DEFAULTS, attempt, lambda _result: None)
+        self.assertEqual(set(result), set(range(120)) - bad)
+        self.assertEqual(sorted(row['feature'] for row in skipped), [0, 51])
+        self.assertEqual({row['reason'] for row in skipped}, {'synthetic conflict'})
+        self.assertLessEqual(count, 64)
+        self.assertEqual(count, len(calls))
 
 
 if __name__ == '__main__':

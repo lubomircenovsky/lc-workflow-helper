@@ -51,11 +51,40 @@ class LCW_PG_CADState(bpy.types.PropertyGroup):
     workflow_mode: EnumProperty(name="Workflow", items=(("AUTO", "Auto", "Analyze and choose validated variants automatically"), ("POWER_USER", "Power user", "Choose reconstruction operations manually")), default="AUTO")
     workflow_schema: IntProperty(default=0, options={"HIDDEN"})
     auto_objective: EnumProperty(name="Objective", items=(("LIGHTWEIGHT", "Lightweight", "Choose the validated variant with the fewest triangles; support loops may be omitted"), ("EDITABLE", "Editable", "Prefer reconstructing more regions and keeping support loops around holes; triangle count decides only ties")), default="LIGHTWEIGHT")
+    auto_search: EnumProperty(
+        name="Search",
+        items=(("THOROUGH", "Thorough", "Compare all regular variants and eligible fallbacks"),
+               ("FAST", "Fast", "Keep a validated baseline and stop after a complete, reduced preferred result. May miss a better variant")),
+        default="THOROUGH",
+    )
+    revolved_profiles: BoolProperty(
+        name="Revolved Profiles", default=False,
+        description="Try uniform rings on standalone turned solids without detected features or sharp edges",
+    )
+    auto_revolved_profiles: BoolProperty(
+        name="Revolved Profiles", default=False,
+        description="Try uniform rings on standalone turned solids without detected features or sharp edges",
+    )
+    auto_source_repair: BoolProperty(
+        name="Repair Open Solids", default=False,
+        description="Before reconstruction, collapse source edges up to 0.2 mm at open or non-manifold seams "
+                    "and cap holes that lie in one plane. Repaired solids are always reported as Review",
+    )
+    auto_reduction: FloatProperty(
+        name="Curve Reduction", default=80.0, min=0.0, max=100.0, precision=1,
+        description="0 keeps curve samples. Higher values simplify bends, corners and holes together. "
+                    "80 targets 12 sides per circle, 100 targets 8. This is a strength, not a triangle percentage")
+    # Read old scene values for compatibility only. They no longer control Auto.
     auto_hole_detail_factor: FloatProperty(name="Hole Detail", default=1.0, min=0.1, max=2.0, precision=2)
-    auto_perimeter_clearance_mm: FloatProperty(name="Perimeter Clearance (mm)", description="Nominal circular-hole support clearance; 0 = choose clearance automatically to reduce loop vertices; a positive value is preferred and reduced only where a support loop does not fit", default=0.0, min=0.0, precision=2)
+    auto_perimeter_clearance_mm: FloatProperty(name="Perimeter Clearance (mm)", description="Gap from the opening to the supporting sides in millimetres; 0 = choose clearance automatically to reduce loop vertices; a positive value is preferred and reduced only where a support loop does not fit", default=0.0, min=0.0, precision=2)
     auto_epsilon_mm: FloatProperty(name="Deviation Limit (mm)", default=0.4, min=0.000001)
     auto_hole_epsilon_mm: FloatProperty(name="Hole Deviation (mm)", description="Independent hole tolerance; 0 uses the general limit", default=0.0, min=0.0, precision=3)
     auto_run_settings_open: BoolProperty(name="Run Settings", default=False)
+    hide_previous_results: BoolProperty(
+        name="Hide Overlapping Inputs and Results",
+        description="After all solids validate, hide the source and matching earlier outputs in this view layer. Render visibility is unchanged",
+        default=True,
+    )
     mode: EnumProperty(name="Input", items=(("COLLECTION", "Collection", "Process a collection and its children"), ("SELECTED", "Selected Objects", "Process selected mesh objects")), default="COLLECTION")
     input_collection: PointerProperty(name="Input Collection", type=bpy.types.Collection)
     output_collection: PointerProperty(name="Output Collection", type=bpy.types.Collection)
@@ -69,8 +98,8 @@ class LCW_PG_CADState(bpy.types.PropertyGroup):
     hole_epsilon_mm: FloatProperty(name="Hole Deviation (mm)", description="Independent sampled deviation limit near reconstructed circular holes; 0 uses Deviation Limit. Other surfaces keep the general limit", default=0.0, min=0.0, precision=3)
     separate_solids: BoolProperty(name="Separate Solids", description="Reconstruct shells independently, including closed shells at many-face edges and unambiguous measured shared caps. Ambiguous open junction patches stay together. Assembly intersections are retained, not certified as one nonintersecting mesh", default=False)
     preserve_curve_segmentation: BoolProperty(name="Preserve Curve Segmentation", description="Keep existing hole and curved-surface contours unchanged while applying selected perimeter and planar cleanup operations", default=False)
-    perimeter_loops: BoolProperty(name="Perimeter Loops", description="Build support loops around circular holes; can be run alone on an existing mesh", default=True)
-    perimeter_clearance_mm: FloatProperty(name="Clearance (mm)", description="Nominal gap from a circular hole to its support loop in millimetres; 0 = choose clearance automatically to reduce loop vertices; a positive value is kept", default=0.0, min=0.0, precision=2)
+    perimeter_loops: BoolProperty(name="Perimeter Loops", description="Build support loops around round and rectangular holes and reconstructed cutouts", default=True)
+    perimeter_clearance_mm: FloatProperty(name="Clearance (mm)", description="Gap from the opening to the supporting sides in millimetres; 0 = choose clearance automatically to reduce loop vertices; a positive value is kept", default=0.0, min=0.0, precision=2)
     arcs: BoolProperty(name="Arcs", description="Detect and reduce concave and convex open arcs", default=True)
     outer_cylinders: BoolProperty(name="Outer Cylinders", description="Reconstruct closed outer cylindrical surfaces", default=True)
     background_cleanup: BoolProperty(name="Background Cleanup", description="Dissolve only validated background-plane edges", default=True)
@@ -149,7 +178,7 @@ def migrate_workflows(_unused):
         legacy_fields = ('mode', 'input_collection', 'output_collection', 'run_root',
                          'epsilon_mm', 'hole_detail_factor', 'hole_epsilon_mm',
                          'perimeter_clearance_mm', 'circular_holes', 'perimeter_loops',
-                         'arcs', 'outer_cylinders', 'background_cleanup', 'straight_walls',
+                         'arcs', 'outer_cylinders', 'background_cleanup', 'straight_walls', 'revolved_profiles',
                          'normal_override', 'separate_solids', 'preserve_curve_segmentation')
         legacy = (not state.is_property_set('workflow_schema') and
                   (any(state.is_property_set(name) for name in legacy_fields) or bool(state.results)))

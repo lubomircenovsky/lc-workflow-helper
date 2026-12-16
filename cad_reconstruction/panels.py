@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import math
+
 import bpy
+
+from ..cad_mesh_tool.auto_policy import angular_step
 
 from . import jobs, problem_select, protection, status_overlay, ui_status, ui_text
 from ..icons import draw_header_icon, status_icon
@@ -65,6 +69,7 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
             controls = box.column(align=True)
             controls.enabled = not busy
             controls.prop(state, "mode", expand=True)
+            controls.operator("lcw.cad_step_import", text="Import STEP Solids", icon="IMPORT")
             if state.mode == "COLLECTION":
                 controls.prop(state, "input_collection")
                 if not auto:controls.prop(state, "output_collection")
@@ -94,17 +99,18 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
 
         if auto:
             box = layout.box()
-            box.label(text="Objective & Limits", icon="PREFERENCES")
+            box.label(text="Mesh Simplification", icon="PREFERENCES")
             controls = box.column(align=True)
             controls.enabled = not busy
             controls.row(align=True).prop(state, "auto_objective", expand=True)
-            controls.prop(state, "auto_hole_detail_factor", slider=True)
+            controls.prop(state, "auto_reduction", slider=True)
             controls.prop(state, "auto_perimeter_clearance_mm")
-            controls.prop(state, "auto_epsilon_mm")
-            controls.prop(state, "auto_hole_epsilon_mm")
-            hint = ("Editable keeps more regions and support loops; triangles decide ties."
-                    if state.auto_objective == "EDITABLE" else
-                    "Lightweight chooses fewer triangles; support loops may be omitted.")
+            step = angular_step(state.auto_reduction)
+            hint = (f"Target: {math.ceil(math.tau / step - 1e-8)} sides per circle, "
+                    f"{math.ceil(math.pi / (2 * step) - 1e-8)} per quarter turn."
+                    if step else "Keep original curve samples.")
+            hint += (" Editable prefers support loops." if state.auto_objective == "EDITABLE"
+                     else " Lightweight can omit support loops.")
             for line in ui_text.lines(hint):
                 box.label(text=line, icon="INFO")
         else:
@@ -133,6 +139,9 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
                     row.prop(state, left, text=left_label, toggle=True)
                     row.prop(state, right, text=right_label, toggle=True)
                 controls.prop(state, "preserve_curve_segmentation", text="Keep Curve Segments", toggle=True)
+                field = controls.row(align=True)
+                field.enabled = not state.preserve_curve_segmentation
+                field.prop(state, "revolved_profiles")
                 controls.prop(state, "separate_solids", toggle=True)
                 advanced = _section(
                     controls, state, "normal_section_open", "Advanced Normal Validation", "ERROR"
@@ -173,7 +182,11 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
             controls = settings_box.column(align=True)
             controls.enabled = not busy
             if auto:
+                controls.row(align=True).prop(state, "auto_search", expand=True)
+                controls.prop(state, "auto_revolved_profiles")
+                controls.prop(state, "auto_source_repair")
                 controls.prop(state, "run_root")
+            controls.prop(state, "hide_previous_results")
             controls.prop(state, "concurrent_workers")
             controls.prop(state, "worker_timeout_minutes")
             if state.concurrent_workers >= 8:
@@ -275,7 +288,10 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
             if item.status in {"FAIL", "REVIEW"}:
                 row.operator("lcw.cad_reconstruct", text="Retry").retry_index = index
             if problem_select.can_select(item):
-                result_box.operator("lcw.cad_select_problems", text="Select Problem Areas",
-                                    icon="RESTRICT_SELECT_OFF").result_index = index
+                problems = result_box.row(align=True)
+                problems.operator("lcw.cad_select_problems", text="Select Problem Areas",
+                                  icon="RESTRICT_SELECT_OFF").result_index = index
+                problems.operator("lcw.cad_mark_problems", text="Vertex Group",
+                                  icon="GROUP_VERTEX").result_index = index
         if len(state.results) > state.results_visible:
             box.operator("lcw.cad_more_results", text="Show 5 More", icon="ADD")

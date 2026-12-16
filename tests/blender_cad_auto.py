@@ -66,7 +66,9 @@ try:
         assert 2<=len(body['trials'])<=4
         for trial in body['trials']:
             profile=json.loads((Path(good.auto_run_dir)/trial['path']/'profile.json').read_text())
-            assert profile['epsilon_m']==.0015 and profile['hole_detail_factor']==.5
+            assert profile['auto_reduction'] == 80 and profile['hole_detail_factor'] == 1.
+            assert profile['perimeter_clearance_mm'] == 1.5
+            assert profile['epsilon_m'] != .0015  # Legacy hidden fields cannot override the slider.
             assert profile['straight_walls']['normal_limit_deg'] is None
         assert fingerprint(obj)==before and state.epsilon_mm==9. and not state.arcs
         state.workflow_mode='POWER_USER';state.workflow_mode='AUTO'

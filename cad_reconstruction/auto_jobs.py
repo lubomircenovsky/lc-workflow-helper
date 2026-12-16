@@ -22,20 +22,20 @@ from ..cad_mesh_tool.auto_policy import completed_bodies, objective_name
 from ..cad_mesh_tool.mesh_io import capture, fingerprint
 from ..cad_mesh_tool.processes import spawn_options
 from ..cad_mesh_tool.solids import solid_partitions
-from . import jobs
+from . import jobs, problem_faces
 
 
 def settings(state):
-    values = dict(epsilon_m=state.auto_epsilon_mm/1000,
-                  hole_detail_factor=state.auto_hole_detail_factor,
-                  hole_epsilon_mm=state.auto_hole_epsilon_mm,
+    values = dict(auto_reduction=state.auto_reduction,
                   perimeter_clearance_mm=state.auto_perimeter_clearance_mm)
-    if not all(math.isfinite(value) for value in values.values()):raise ValueError('Auto values must be finite')
-    if values['epsilon_m'] <= 0 or not .1 <= values['hole_detail_factor'] <= 2:
-        raise ValueError('Invalid Auto deviation or hole detail')
-    if min(values['hole_epsilon_mm'], values['perimeter_clearance_mm']) < 0:
-        raise ValueError('Auto clearances and hole deviation must not be negative')
+    if not 0 <= values['auto_reduction'] <= 100:
+        raise ValueError('Curve reduction must be between 0 and 100')
+    if not math.isfinite(values['perimeter_clearance_mm']) or values['perimeter_clearance_mm'] < 0:
+        raise ValueError('Perimeter clearance must be finite and non-negative')
     values['auto_objective'] = objective_name(getattr(state, 'auto_objective', 'LIGHTWEIGHT'))
+    values['auto_search'] = getattr(state, 'auto_search', 'THOROUGH')
+    values['revolved_profiles'] = getattr(state, 'auto_revolved_profiles', False)
+    values['source_repair'] = getattr(state, 'auto_source_repair', False)
     return values
 
 
@@ -65,6 +65,8 @@ class AutoBatch(jobs.CADBatch):
         self.objects = tuple(objects)
         self.root = root
         self.retry_component = retry_component
+        self.view_layer = context.view_layer
+        self.incomplete = set()
         self.max_workers = min(max(int(state.concurrent_workers), 1), 16)
         self.timeout_seconds = jobs.worker_timeout_seconds(state)
         self.completed = 0
@@ -229,7 +231,8 @@ class AutoBatch(jobs.CADBatch):
                     manifest = dict(manifest, partial=status == 'REVIEW', summary=reason)
             except Exception as error:
                 status = 'FAIL';reason = f'Auto import/integrity failure: {error}'
-            jobs._result_record(state, source, directory, status, reason, 'Auto complete', output,
+            stage = (status == 'FAIL' and problem_faces.auto_stage(item)) or 'Auto complete'
+            jobs._result_record(state, source, directory, status, reason, stage, output,
                                 manifest, item.get('guarded', False), row_index, 0., item.get('seconds', 0.))
             row.execution_mode = 'AUTO';row.auto_run_dir = str(job['run_dir'])
             row.component_index = component;row.source_label = f'{source.name} / Solid {component+1}'
@@ -269,6 +272,8 @@ class AutoBatch(jobs.CADBatch):
         job = self.running[index]
         report_path = job['run_dir']/'auto_manifest.json'
         complete = report_path.exists() and json.loads(report_path.read_text(encoding='utf8')).get('complete')
+        if not complete or job.get('timed_out'):
+            self.incomplete.add(self.objects[self.items[index]['object']])
         if not complete and not job.get('timed_out'):
             job['interrupted_reason'] = 'Worker stopped unexpectedly'
         self._import_completed(index)
@@ -339,6 +344,8 @@ class AutoBatch(jobs.CADBatch):
             return True
         if not self.running and not self.queue:
             shutil.rmtree(self.slot_dir, ignore_errors=True)
+            if self.retry_component is None:
+                jobs.show_latest_results(state, self.row_offset, self.view_layer, self.incomplete)
             state.progress = f'Complete: {len(self.items)} CAD work item(s)'
             return False
         self._progress()

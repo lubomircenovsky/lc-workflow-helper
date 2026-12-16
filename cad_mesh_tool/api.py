@@ -29,6 +29,7 @@ def prepare_selected(
     component_faces=None,
     component_index=None,
     component_reversed_faces=(),
+    revolved_profiles=False,
 ):
     obj = obj or bpy.context.active_object
     if obj is None:
@@ -77,10 +78,11 @@ def prepare_selected(
         sample_count=20000,
         coverage_status='REQUIRES_REVIEW',
         straight_walls=wall_settings,
-        compound_perimeter_policy='straight_strips_v1',
+        compound_perimeter_policy='aligned_cutouts_v2',
         operations=selected_operations,
         preserve_nonmanifold=bool(preserve_nonmanifold),
         preserve_curve_segmentation=bool(preserve_curve_segmentation),
+        revolved_profiles=bool(revolved_profiles),
         perimeter_clearance_mm=perimeter_clearance_mm,
         hole_detail_factor=hole_detail_factor,
         hole_epsilon_mm=hole_epsilon_mm,

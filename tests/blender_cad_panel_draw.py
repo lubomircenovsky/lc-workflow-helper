@@ -112,7 +112,9 @@ try:
     with bpy.context.temp_override(area=area):
         LCW_PT_cad_reconstruction.draw(SimpleNamespace(layout=Layout(calls, icons)), bpy.context)
     properties={c[1] for c in calls if c[0]=='prop'}
-    assert {'auto_hole_detail_factor','auto_epsilon_mm','auto_hole_epsilon_mm','auto_perimeter_clearance_mm'}<=properties
+    assert {'auto_reduction', 'auto_perimeter_clearance_mm', 'auto_objective'} <= properties
+    assert not {'auto_hole_detail_factor', 'auto_epsilon_mm', 'auto_hole_epsilon_mm',
+                'auto_search', 'auto_revolved_profiles'} & properties
     assert not {'hole_detail_factor','epsilon_mm','arcs','separate_solids','normal_override','output_collection','concurrent_workers'}&properties
     assert not any(c[:2]==('operator','lcw.cad_analyze') for c in calls)
     assert any(c[3].get('text')=='Analyze & Reconstruct' for c in calls)
@@ -170,14 +172,14 @@ try:
         calls = []
         draw(calls)
         texts = [c[1] for c in calls if c[0] == 'label']
-        assert ('Objective & Limits' in texts) == (mode == 'AUTO'), (mode, texts)
+        assert ('Mesh Simplification' in texts) == (mode == 'AUTO'), (mode, texts)
         run_index = next(i for i, c in enumerate(calls) if c[:2] == ('label', 'Run'))
         assert calls[run_index][3].get('icon') == 'PLAY'
         line_index = next(i for i, c in enumerate(calls) if c[:2] == ('separator', 'LINE'))
         results_index = next(i for i, c in enumerate(calls) if c[:2] == ('label', 'Results'))
         assert run_index < line_index < results_index, (run_index, line_index, results_index)
         if mode == 'AUTO':
-            assert label_icon(calls, 'Objective & Limits') == {'icon': 'PREFERENCES'}
+            assert label_icon(calls, 'Mesh Simplification') == {'icon': 'PREFERENCES'}
         reconstruct = next(c for c in calls if c[:2] == ('operator', 'lcw.cad_reconstruct'))
         assert reconstruct[4] == 1.3, reconstruct
     print('CAD_PANEL_SECTION_HEADINGS_OK')

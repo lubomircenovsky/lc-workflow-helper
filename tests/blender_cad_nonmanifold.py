@@ -157,16 +157,16 @@ try:
         assert rows[1].output.vertex_groups.get('CAD_Skipped') is not None
         assert all(fingerprint(obj) == source_hashes[obj.name] for obj in (good, bad))
         print('CAD_NONMANIFOLD_MIXED_BATCH_OK', [row.status for row in rows])
-    for selected in bpy.context.selected_objects:
-        selected.select_set(False)
-    bad.select_set(True)
-    bpy.context.view_layer.objects.active = bad
+    assert bad.hide_get()
+    assert bpy.ops.lcw.cad_select_source(result_index=len(state.results) - 1) == {'FINISHED'}
+    assert bad.visible_get() and bad.select_get()
     with tempfile.TemporaryDirectory() as directory:
         state.run_root = directory
         assert bpy.ops.lcw.cad_reconstruct() == {'FINISHED'}
         automatic = state.results[-1]
         assert automatic.status == 'REVIEW' and automatic.preserve_nonmanifold
         assert automatic.output is not None and automatic.output.vertex_groups.get('CAD_Skipped')
+        assert bpy.ops.lcw.cad_select_source(result_index=len(state.results) - 1) == {'FINISHED'}
         assert bpy.ops.lcw.cad_reconstruct(preserve_nonmanifold=True) == {'FINISHED'}
         row = state.results[-1]
         assert row.status == 'REVIEW' and row.preserve_nonmanifold

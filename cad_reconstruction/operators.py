@@ -9,7 +9,7 @@ from pathlib import Path
 import bpy
 from bpy.props import BoolProperty, IntProperty
 
-from . import jobs, status_overlay, ui_text, analysis_jobs
+from . import jobs, problem_select, status_overlay, ui_text, analysis_jobs
 
 
 class LCW_OT_cad_analyze(bpy.types.Operator):
@@ -254,7 +254,10 @@ class LCW_OT_cad_reconstruct(bpy.types.Operator):
         if active:
             return {"RUNNING_MODAL"}
         self._finish(context)
-        return {"CANCELLED"} if self._job.cancelled else {"FINISHED"}
+        if self._job.cancelled:
+            return {"CANCELLED"}
+        problem_select.offer_marks(self._job.row_offset)
+        return {"FINISHED"}
 
     def _finish(self, context):
         state = self._job.scene.lcw_cad_reconstruction
@@ -292,9 +295,13 @@ class LCW_OT_cad_select_source(bpy.types.Operator):
         if self.result_index >= len(results) or results[self.result_index].source is None:
             return {"CANCELLED"}
         source = results[self.result_index].source
-        for obj in context.selected_objects:
-            obj.select_set(False)
         try:
+            source.hide_set(False)
+            if not source.visible_get():
+                self.report({"WARNING"}, "Source collection or object is disabled in this view layer")
+                return {"CANCELLED"}
+            for obj in context.selected_objects:
+                obj.select_set(False)
             source.select_set(True)
             context.view_layer.objects.active = source
         except RuntimeError:

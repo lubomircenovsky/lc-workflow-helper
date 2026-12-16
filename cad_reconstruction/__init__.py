@@ -3,8 +3,9 @@ from __future__ import annotations
 
 def non_ui_classes():
     from . import operators, problem_select, protection, result_actions, settings, uv_prep
+    from .step_import import LCW_OT_cad_step_import
 
-    return (*settings.CLASSES, *operators.CLASSES, *result_actions.CLASSES,
+    return (*settings.CLASSES, LCW_OT_cad_step_import, *operators.CLASSES, *result_actions.CLASSES,
             *uv_prep.CLASSES, *protection.CLASSES, *problem_select.CLASSES)
 
 

@@ -26,6 +26,8 @@ def normalize(options=None):
 
 
 def decision(category, operations, preserve_curve_segmentation=False):
+    if category == "rectangular_hole":
+        return "PERIMETER_ONLY" if operations["perimeter_loops"] else "DISABLED"
     if category == "circular_hole":
         if preserve_curve_segmentation:
             return "PERIMETER_ONLY" if operations["perimeter_loops"] else "DISABLED"

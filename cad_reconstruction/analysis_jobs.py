@@ -34,6 +34,7 @@ class CADAnalysis:
         self.profile = dict(epsilon_m=state.epsilon_mm/1000, sample_count=750,
                             operations={name:bool(getattr(state,name)) for name in DEFAULTS},
                             preserve_curve_segmentation=state.preserve_curve_segmentation,
+                            revolved_profiles=getattr(state, 'revolved_profiles', False),
                             perimeter_clearance_mm=state.perimeter_clearance_mm,
                             hole_epsilon_mm=state.hole_epsilon_mm,hole_detail_factor=state.hole_detail_factor,
                             separate_solids=state.separate_solids,code_hash=code_hash())

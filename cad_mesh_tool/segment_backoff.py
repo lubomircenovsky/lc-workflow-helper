@@ -22,7 +22,7 @@ def relax_near_distance_failure(source, features, validation):
         near.update(np.argsort(np.sum((vertices-point)**2, axis=1), kind='stable')[:3].tolist())
     changes = []
     for feature in features:
-        if (feature.get('decision') != 'REBUILD' or
+        if (feature.get('decision') != 'REBUILD' or feature.get('shared_profile') or
                 feature['segments'] >= feature['segments_before'] or
                 not near.intersection(feature['vertices'])):
             continue

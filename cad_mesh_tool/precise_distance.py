@@ -75,12 +75,17 @@ def _spatial_order(points, bits=10):
     return np.argsort(code, kind='stable')
 
 
-def accurate_distances(points,triangles,bvh):
+def distance_index(triangles):
+    low, high = triangles.min(axis=1), triangles.max(axis=1)
+    tree = _candidate_tree(low, high) if len(triangles) >= 2048 else None
+    return low, high, tree
+
+
+def accurate_distances(points,triangles,bvh,index=None):
     from mathutils import Vector
-    low=triangles.min(axis=1);high=triangles.max(axis=1)
+    low, high, tree = index if index is not None else distance_index(triangles)
     values=np.full(len(points),np.inf,dtype=float)
     if len(triangles) >= 2048 and len(points):
-        tree = _candidate_tree(low, high)
         # Each point's exact minimum depends only on that point and its own
         # upper bound, so the visiting order is free. Spatially coherent
         # batches (Morton order) share tree nodes and leaves, which removes

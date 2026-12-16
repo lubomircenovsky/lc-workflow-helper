@@ -38,6 +38,6 @@ try:
     assert len(timings['segment_attempts']) == 2
     assert timings['segment_attempts'][0]['failed_checks'] == ['sampled_distance']
     assert len(candidate['perimeters']) == 4
-    print('CAD_PRODUCTION_SHARED_RAIL_BACKOFF_OK')
+    print('PASS blender_cad_production_backoff CAD_PRODUCTION_SHARED_RAIL_BACKOFF_OK')
 finally:
     bpy.data.meshes.remove(mesh)

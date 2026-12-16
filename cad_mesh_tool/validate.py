@@ -1,12 +1,21 @@
 """Checks actual Blender loop triangulation; reports sampled, not exact Hausdorff distance."""
 
+import json
 import time
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from .geometry import topology
-from .precise_distance import accurate_distances
+from .precise_distance import accurate_distances, distance_index
 from .intersections import intersections
+
+
+# Longest edge / corresponding altitude. Extremely thin positive-area
+# triangles can survive winding checks after Blender tessellates an n-gon.
+SLIVER_RATIO = 10_000
+# An inherited sliver may become at most this much thinner (Qout / Qin of
+# its own source triangle); a larger growth is a reconstruction defect.
+INHERITED_SLIVER_GROWTH = 1.05
 
 
 def quality(v, t):
@@ -14,6 +23,36 @@ def quality(v, t):
     area2 = np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1)
     length2 = np.maximum.reduce([((p[:, (i + 1) % 3] - p[:, i]) ** 2).sum(1) for i in range(3)])
     return length2 / np.maximum(area2, 1e-30), area2 / 2
+
+
+def split_slivers(v, t, bq, w, u, aq, source_to_output, tolerance=1e-6):
+    """Return (introduced, inherited) output sliver indices.
+
+    A sliver is inherited only when the same three source vertices survive
+    within tolerance as one output triangle whose quality is at most
+    INHERITED_SLIVER_GROWTH times that source triangle's quality. Every other
+    thin triangle counts as introduced by reconstruction, including a moved
+    or noticeably thinner copy of a source sliver.
+    """
+    slivers = np.flatnonzero(aq > SLIVER_RATIO)
+    if source_to_output is None or not len(slivers):
+        return slivers, slivers[:0]
+    mapped = np.asarray(source_to_output)[t]
+    limits = {}
+    for j in np.flatnonzero(bq > SLIVER_RATIO):
+        ids = mapped[j]
+        if (
+            np.isfinite(bq[j])
+            and ids.min() >= 0
+            and ids.max() < len(w)
+            and np.max(abs(w[ids] - v[t[j]])) <= tolerance
+        ):
+            key = frozenset(ids.tolist())
+            # Several source triangles on one vertex set: the strictest limit wins.
+            limits[key] = min(limits.get(key, np.inf), INHERITED_SLIVER_GROWTH * bq[j])
+    # Missing limit (-inf) and NaN comparisons are False, so they never excuse a sliver.
+    kept = np.array([aq[i] <= limits.get(frozenset(u[i].tolist()), -np.inf) for i in slivers], dtype=bool)
+    return slivers[~kept], slivers[kept]
 
 
 def stats(q):
@@ -65,9 +104,14 @@ def point_limits(points, epsilon, regions):
     return limits
 
 
-def distance(points, v, t, epsilon=None, regions=(), center=None):
+def _surface(v, t):
     bvh = BVHTree.FromPolygons([Vector(x) for x in v], [tuple(map(int, x)) for x in t], all_triangles=True)
-    d = accurate_distances(points, v[t], bvh)
+    triangles = v[t]
+    return triangles, bvh, distance_index(triangles)
+
+
+def distance(points, v, t, epsilon=None, regions=(), center=None, surface=None):
+    d = accurate_distances(points, *(surface if surface is not None else _surface(v, t)))
     result = dict(
         max_mm=float(d.max() * 1000),
         p95_mm=float(np.percentile(d, 95) * 1000),
@@ -100,6 +144,7 @@ def validate(
     timings=None,
     hole_deviation_regions=(),
     locked_cycles=(),
+    cache=None,
 ):
     started = time.perf_counter()
     mesh.calc_loop_triangles()
@@ -112,23 +157,39 @@ def validate(
     aq, aa = quality(w, u)
     poly = np.array([x.polygon_index for x in mesh.loop_triangles])
     labels = np.array(roles)[poly]
+    slivers, inherited = split_slivers(v, t, bq, w, u, aq, source_to_output)
     f = [list(p.vertices) for p in mesh.polygons]
     top = topology(f)
     oldtop = topology(snapshot['faces'])
     if timings is None:
         timings = {}
-    print('VALIDATE intersections', flush=True)
-    phase = time.perf_counter()
-    isect = intersections(w, u)
-    timings['intersections_seconds'] = time.perf_counter() - phase
-    print('VALIDATE source_to_result', flush=True)
-    phase = time.perf_counter()
-    forward = distance(samples(v, t, ba, sample_count), w, u, epsilon, hole_deviation_regions, center)
-    timings['source_to_result_seconds'] = time.perf_counter() - phase
-    print('VALIDATE result_to_source', flush=True)
-    phase = time.perf_counter()
-    backward = distance(samples(w, u, aa, sample_count), v, t, epsilon, hole_deviation_regions, center)
-    timings['result_to_source_seconds'] = time.perf_counter() - phase
+    # One cache per worker variant. Only the triangle queries can be reused.
+    # Polygon incidence, roles, quality, sharp flags and locks are checked anew.
+    if cache is None:
+        cache = {}
+    source_key = (center.tobytes(), v.tobytes(), t.tobytes())
+    if cache.get('source') != source_key:
+        cache.clear()
+        cache.update(source=source_key, surface=_surface(v, t), samples={})
+    key = (w.tobytes(), u.tobytes(), sample_count, epsilon, json.dumps(hole_deviation_regions))
+    if cache.get('key') == key:
+        isect, forward, backward = cache['queries']
+        timings.update(intersections_seconds=0., source_to_result_seconds=0.,
+                       result_to_source_seconds=0., reused_triangle_queries=True)
+    else:
+        phase = time.perf_counter()
+        isect = intersections(w, u)
+        timings['intersections_seconds'] = time.perf_counter() - phase
+        phase = time.perf_counter()
+        if sample_count not in cache['samples']:
+            cache['samples'][sample_count] = samples(v, t, ba, sample_count)
+        forward = distance(cache['samples'][sample_count], w, u, epsilon, hole_deviation_regions, center)
+        timings['source_to_result_seconds'] = time.perf_counter() - phase
+        phase = time.perf_counter()
+        backward = distance(samples(w, u, aa, sample_count), v, t, epsilon,
+                            hole_deviation_regions, center, cache['surface'])
+        timings['result_to_source_seconds'] = time.perf_counter() - phase
+        cache.update(key=key, queries=(isect, forward, backward))
     annulus = stats(aq[labels == 'PERIMETER_RING'])
     edge_roles = {}
     for fi, face in enumerate(f):
@@ -141,7 +202,10 @@ def validate(
                 errors.append(dict(perimeter=pi, reason='direct_join_has_helper_geometry'))
             for a, b in zip(p['hole'], p['hole'][1:] + p['hole'][:1]):
                 rr = edge_roles.get(tuple(sorted((a, b))), [])
-                if len(rr) != 2 or set(rr) != {'BACKGROUND_PLANE', 'DETAIL_REBUILT'}:
+                walls = {'DETAIL_REBUILT'}
+                if p.get('kind') == 'compound':
+                    walls.update({'PROTECTED_OTHER', 'LOCKED_FEATURE'})
+                if len(rr) != 2 or 'BACKGROUND_PLANE' not in rr or not walls.intersection(rr):
                     errors.append(dict(perimeter=pi, edge=[a, b], roles=rr))
             continue
         for ringname in ('ids', 'hole'):
@@ -236,6 +300,12 @@ def validate(
         triangle_reduction_required=require_reduction,
         before=dict(v=len(v), f=len(snapshot['faces']), t=len(t), q=stats(bq)),
         after=dict(v=len(w), f=len(f), t=len(u), q=stats(aq)),
+        sliver_count=len(slivers),
+        inherited_sliver_count=len(inherited),
+        worst_slivers=[
+            dict(face=int(poly[i]), role=str(labels[i]), vertices=u[i].tolist(), ratio=float(aq[i]))
+            for i in sorted(slivers, key=aq.__getitem__, reverse=True)[:10]
+        ],
         quality_by_role={r: stats(aq[labels == r]) for r in sorted(set(labels))},
         perimeter_errors=errors,
         straight_perimeter_errors=strip_errors,
