@@ -165,6 +165,19 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
         else:
             row.operator("lcw.cad_analyze", text="Analyze", icon="VIEWZOOM")
             row.operator("lcw.cad_reconstruct", text="Reconstruct", icon="MOD_REMESH")
+        finish = action_box.column(align=True)
+        finish.enabled = not busy
+        steps = finish.row(align=True)
+        for name in ("finish_clear_normals", "finish_dissolve", "finish_sharp"):
+            steps.prop(state, name)
+        angles = finish.row(align=True)
+        angles.label(text="")
+        for enabled, name in ((state.finish_dissolve, "finish_dissolve_angle"),
+                              (state.finish_sharp, "finish_sharp_angle")):
+            cell = angles.row(align=True)
+            cell.active = enabled
+            cell.prop(state, name, text="")
+        finish.operator("lcw.cad_finish_meshes", text="Finish Selected Meshes", icon="MESH_DATA")
         if running:
             action_box.operator("lcw.cad_cancel", icon="CANCEL")
         if state.progress:

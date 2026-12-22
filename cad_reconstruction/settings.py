@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
@@ -69,6 +71,26 @@ class LCW_PG_CADState(bpy.types.PropertyGroup):
         name="Repair Open Solids", default=False,
         description="Before reconstruction, collapse source edges up to 0.2 mm at open or non-manifold seams "
                     "and cap holes that lie in one plane. Repaired solids are always reported as Review",
+    )
+    finish_clear_normals: BoolProperty(
+        name="Clear Normals", default=True,
+        description="Clear custom split normals of the selected meshes",
+    )
+    finish_dissolve: BoolProperty(
+        name="Limited Dissolve", default=True,
+        description="Limited Dissolve over all faces of the selected meshes",
+    )
+    finish_sharp: BoolProperty(
+        name="Sharp by Angle", default=True,
+        description="Mark edges sharper than the angle as sharp; existing sharp edges are kept",
+    )
+    finish_dissolve_angle: FloatProperty(
+        name="Dissolve Angle", subtype="ANGLE", default=math.radians(0.1), min=0.0, max=math.pi,
+        precision=2, description="Maximum angle between faces that Limited Dissolve merges",
+    )
+    finish_sharp_angle: FloatProperty(
+        name="Sharp Angle", subtype="ANGLE", default=math.radians(60.0), min=0.0, max=math.pi,
+        precision=1, description="Edges with a larger angle between faces are marked sharp",
     )
     auto_reduction: FloatProperty(
         name="Curve Reduction", default=80.0, min=0.0, max=100.0, precision=1,

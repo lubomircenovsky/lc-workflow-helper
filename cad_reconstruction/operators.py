@@ -359,6 +359,54 @@ class LCW_OT_cad_open_run(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class LCW_OT_cad_finish_meshes(bpy.types.Operator):
+    bl_idname = "lcw.cad_finish_meshes"
+    bl_label = "Finish Selected Meshes"
+    bl_description = (
+        "Run the checked steps on all faces of the selected meshes: Limited Dissolve, "
+        "Set Sharpness by Angle (existing sharp edges are kept) and Clear Custom Normals"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode in {"OBJECT", "EDIT_MESH"} and any(
+            obj.type == "MESH" and obj.data.is_editable for obj in context.selected_objects)
+
+    def execute(self, context):
+        state = context.scene.lcw_cad_reconstruction
+        meshes = [obj for obj in context.selected_objects if obj.type == "MESH" and obj.data.is_editable]
+        if not (state.finish_clear_normals or state.finish_dissolve or state.finish_sharp):
+            self.report({"WARNING"}, "No step is checked")
+            return {"CANCELLED"}
+        previous = context.mode
+        if previous != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        if state.finish_dissolve or state.finish_sharp:
+            active = context.view_layer.objects.active
+            if active not in meshes:
+                context.view_layer.objects.active = meshes[0]
+            # Multi-object Edit Mode: the edit operators run on every selected mesh at once.
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_mode(type="FACE")
+            bpy.ops.mesh.select_all(action="SELECT")
+            if state.finish_dissolve:
+                bpy.ops.mesh.dissolve_limited(angle_limit=state.finish_dissolve_angle)
+            if state.finish_sharp:
+                bpy.ops.mesh.set_sharpness_by_angle(angle=state.finish_sharp_angle, extend=True)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            context.view_layer.objects.active = active
+        if state.finish_clear_normals:
+            # Last: Set Sharpness by Angle adds a custom normal layer in Blender 5.2.
+            for obj in meshes:
+                with context.temp_override(active_object=obj, object=obj, selected_objects=[obj]):
+                    bpy.ops.mesh.customdata_custom_splitnormals_clear()
+        if previous != "OBJECT":
+            bpy.ops.object.mode_set(mode="EDIT")
+        self.report({"INFO"}, f"Finished {len(meshes)} mesh(es)")
+        return {"FINISHED"}
+
+
 CLASSES = (
     LCW_OT_cad_analyze,
     LCW_OT_cad_apply_recommendation,
@@ -369,4 +417,5 @@ CLASSES = (
     LCW_OT_cad_object_colors,
     LCW_OT_cad_hide_object_colors,
     LCW_OT_cad_open_run,
+    LCW_OT_cad_finish_meshes,
 )
