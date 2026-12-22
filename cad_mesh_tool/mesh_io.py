@@ -66,6 +66,11 @@ def fingerprint(obj):
     )
     from .protected import faces_from_mesh
 
+    if obj.data.get('cad_step_cylinders'):
+        data['step_cylinders'] = obj.data['cad_step_cylinders']
+        step = obj.data.attributes.get('cad_step_face')
+        if step and step.domain == 'FACE' and step.data_type == 'INT':
+            data['step_faces'] = [x.value for x in step.data]
     protected = faces_from_mesh(obj.data)
     if protected:
         # Only present when authored, so unprotected sources keep their hashes.
@@ -168,6 +173,10 @@ def capture(obj, preserve_nonmanifold=False, check_topology=True):
         ),
         user_protected_faces=faces_from_mesh(obj.data),
     )
+    if obj.data.get('cad_step_cylinders'):
+        from .step_profiles import capture_cylinders
+
+        capture_cylinders(snapshot, obj.data, m, scale)
     return stitch_snapshot(snapshot, seams)
 
 

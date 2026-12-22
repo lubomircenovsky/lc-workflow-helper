@@ -716,6 +716,10 @@ def reconstruct(
     rim_owners = {}
     rim_capacity = {}
     CY = [c for c in features if c.get('decision', 'REBUILD') == 'REBUILD']
+    from .dimensions import synchronize, check_dimensions
+
+    phases = synchronize(features)
+    original_rows = {}
     for cy in CY:
         if claimed.intersection(cy['faces']):
             raise ValueError('Overlapping cylinder ownership')
@@ -751,6 +755,8 @@ def reconstruct(
             end_span = max(theta.values()) - start_angle if skew_intervals else cy['span']
             sample_theta = {i: a - start_angle for i, a in theta.items()}
             sampling.append((ids, end_normal, end_d, theta, start_angle, end_span, sample_theta))
+        if cy.get('protect_bore'):
+            original_rows[cy['id']] = [sorted(ids, key=theta.get) for ids, _, _, theta, *_ in sampling]
         capacity = min(len(ids) for ids, *_ in sampling) - (0 if cy['full'] else 1)
         rim_capacity[cy['id']] = capacity
         while True:
@@ -773,7 +779,7 @@ def reconstruct(
             for k, vi in enumerate(row):
                 angle = start_angle + end_span * k / n
                 if cy['full'] or k not in (0, n):
-                    a = cy['start'] + angle
+                    a = cy['start'] + angle + phases.get(cy['id'], 0.)
                     xy = c + cy['radius'] * np.array([math.cos(a), math.sin(a)])
                     if end_normal is None:
                         ordered = sorted(ids, key=lambda i: theta[i])
@@ -921,6 +927,7 @@ def reconstruct(
                     item['source_faces'] = sorted(region)
         if claimed.intersection(protected_faces):
             raise GeometricConflict('Protected dependency conflicts with selected feature')
+    dimension_checks = check_dimensions(features, grids, V, vertices, original_rows)
     for cy in perimeter_only:
         frame = np.array(cy['frame'])
         p = (V - cy['origin']) @ frame.T
@@ -1275,6 +1282,7 @@ def reconstruct(
                 dict(
                     patch=gid,
                     ids=square,
+                    feature_id=entry[0]['id'] if entry else None,
                     hole=ring,
                     attempts=attempts,
                     kind='circular' if radius is not None else 'compound',
@@ -1508,7 +1516,11 @@ def reconstruct(
     # --- Phase 6: finalize and verify the candidate
     used = sorted({i for f in outfaces for i in f})
     remap = {i: k for k, i in enumerate(used)}
+    checked_ids = {d[key] for d in dimension_checks for key in ('feature', 'partner') if key in d}
     result = dict(
+        dimension_checks=dimension_checks,
+        dimension_rims={fid: [[remap[i] for i in row] for row in grids[fid]] for fid in checked_ids},
+        original_bores=original_rows,
         vertices=[vertices[i] for i in used],
         faces=[[remap[i] for i in f] for f in outfaces],
         normals=outnormals,

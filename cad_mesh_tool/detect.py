@@ -561,6 +561,28 @@ def discover(vertices, faces, epsilon=0.0004, hole_detail_factor=1.0, hole_epsil
     return plan
 
 
+def discover_relative(vertices, faces, epsilon=0.0004, hole_detail_factor=1., hole_epsilon=None):
+    """Run Auto's proposal step in a unit-diagonal frame, then restore SI values.
+
+    Detection tolerances now follow each isolated solid. The provisional
+    segment budgets are replaced by the angular planner after this step.
+    """
+    points = np.asarray(vertices, dtype=float)
+    scale = float(np.linalg.norm(np.ptp(points, axis=0)))
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError('Cannot normalize a solid without finite extent')
+    center = points.mean(0)
+    plan = discover((points - center) / scale, faces, epsilon, hole_detail_factor, hole_epsilon)
+    for f in plan['features']:
+        f['origin'] = (center + scale * np.array(f['origin'])).tolist()
+        f['center'] = (scale * np.array(f['center'])).tolist()
+        for key in ('lo', 'hi', 'radius', 'residual', 'hole_deviation_m'):
+            if key in f:
+                f[key] *= scale
+    plan['detection_scale_m'] = scale
+    return plan
+
+
 if __name__ == '__main__':
     import json, sys
     from pathlib import Path

@@ -1,10 +1,10 @@
 """Auto batch adapter: light live capture, external planning and incremental import.
 
-Each independent solid of a multi-solid source runs in its own worker process
-(the worker's retry_component path), so large assemblies use every worker slot
-instead of processing their solids one after another in a single process.
+Large solids get independent workers. Small fragments share a process and
+all jobs from one object reuse the same verified partition table.
 """
 import collections
+import hashlib
 import json
 import shutil
 import math
@@ -34,6 +34,9 @@ def settings(state):
         raise ValueError('Perimeter clearance must be finite and non-negative')
     values['auto_objective'] = objective_name(getattr(state, 'auto_objective', 'LIGHTWEIGHT'))
     values['auto_search'] = getattr(state, 'auto_search', 'THOROUGH')
+    values['protect_bores'] = getattr(state, 'auto_protect_bores', True)
+    values['protect_walls'] = getattr(state, 'auto_protect_walls', True)
+    values['adaptive_detection'] = getattr(state, 'auto_adaptive_detection', True)
     values['revolved_profiles'] = getattr(state, 'auto_revolved_profiles', False)
     values['source_repair'] = getattr(state, 'auto_source_repair', False)
     return values
@@ -62,6 +65,7 @@ class AutoBatch(jobs.CADBatch):
         self.scene = context.scene
         state = self.scene.lcw_cad_reconstruction
         self.controls = settings(state)
+        self.unit_scale = self.scene.unit_settings.scale_length
         self.objects = tuple(objects)
         self.root = root
         self.retry_component = retry_component
@@ -128,14 +132,21 @@ class AutoBatch(jobs.CADBatch):
             return
         shared = self.root/uuid.uuid4().hex
         shared.mkdir()
-        (shared/'source.json').write_text(json.dumps(snapshot), encoding='utf8')
+        from ..cad_mesh_tool.solids import component_batches
+
+        batches = component_batches(partitions)
+        payload = json.dumps(dict(snapshot, auto_partitions=partitions)).encode('utf8')
+        digest = hashlib.sha256(payload).hexdigest()
+        (shared/'source.json').write_bytes(payload)
         (shared/'SHARED_SOURCE').write_text('Immutable source shared by per-solid Auto runs\n', encoding='utf8')
         state = self.scene.lcw_cad_reconstruction
         source = self.objects[item['object']]
-        item.update(component=0, snapshot=shared, source_hash=source_hash)
+        item.update(component=0, snapshot=shared, source_hash=source_hash,
+                    components=batches[0], snapshot_digest=digest)
         self._row(item_id).source_label = f'{source.name} / Solid 1'
         children = []
-        for component in range(1, len(partitions)):
+        for batch in batches[1:]:
+            component = batch[0]
             row = state.results.add()
             row.source = source
             row.source_label = f'{source.name} / Solid {component+1}'
@@ -143,7 +154,8 @@ class AutoBatch(jobs.CADBatch):
             row.status = 'PENDING'
             row.stage = 'Queued'
             self.items.append(dict(object=item['object'], component=component, row=len(state.results)-1,
-                                   snapshot=shared, source_hash=source_hash, imported=set()))
+                                   snapshot=shared, source_hash=source_hash, imported=set(),
+                                   components=batch, snapshot_digest=digest))
             children.append(len(self.items)-1)
         # Run the remaining solids of this object next, keeping objects compact.
         self.queue.extendleft(reversed(children))
@@ -157,6 +169,8 @@ class AutoBatch(jobs.CADBatch):
         row.status = 'RUNNING'
         log = None
         try:
+            if bpy.context.scene != self.scene or self.scene.unit_settings.scale_length != self.unit_scale:
+                raise ValueError('Scene or units changed during Auto run. Restart reconstruction.')
             if item['snapshot'] is None:
                 issues = jobs.preflight_object(source, check_topology=False)
                 if issues:raise ValueError('; '.join(issues))
@@ -178,7 +192,9 @@ class AutoBatch(jobs.CADBatch):
             profile = dict(self.controls, method='CAD_AUTO', delivery='CAD_AUTO_VARIANTS',
                            source_name=source.name, source_hash=source_hash,
                            code_hash=code_hash(), tool_version=__version__, sample_count=20000,
-                           unit_scale=bpy.context.scene.unit_settings.scale_length,
+                           unit_scale=self.unit_scale,
+                           component_batch=item.get('components'),
+                           snapshot_digest=item.get('snapshot_digest'),
                            retry_component=item['component'],
                            variant_slot_dir=str(self.slot_dir),
                            worker_timeout_minutes=self.timeout_seconds / 60)
@@ -206,6 +222,8 @@ class AutoBatch(jobs.CADBatch):
             raise ValueError('Auto report source or implementation changed')
         state = self.scene.lcw_cad_reconstruction
         source = self.objects[self.items[index]['object']]
+        # One synchronous UI tick cannot change the source between blocked fragments.
+        current_hash = None
         for item in completed_bodies(report, job.get('timed_out', False),
                                      job.get('interrupted_reason'),
                                      include_unfinished=not job.get('cancelled', False)):
@@ -217,7 +235,10 @@ class AutoBatch(jobs.CADBatch):
             output = None;manifest = {};status = item['status'];reason = item['reason']
             directory = job['run_dir']
             try:
-                if fingerprint(source) != job['source_hash']:raise ValueError('Source changed during Auto run')
+                if current_hash is None:
+                    current_hash = fingerprint(source)
+                if current_hash != job['source_hash']:
+                    raise ValueError('Source changed during Auto run')
                 if item['winner']:
                     directory = (job['run_dir']/item['winner']).resolve()
                     if not directory.is_relative_to(job['run_dir'].resolve()):raise ValueError('Auto result escaped run directory')
@@ -238,7 +259,8 @@ class AutoBatch(jobs.CADBatch):
             row.component_index = component;row.source_label = f'{source.name} / Solid {component+1}'
             row.strategy_summary = f"{item.get('selected_variant', 'Blocked source')}: {reason}"
             if item.get('winner'):
-                row.metrics_summary = f"{item['before']} -> {item['triangles']} triangles | {item['accepted']}/{item['detected']} reconstructed | {item['reduced']} reduced | {len(item['untreated'])} retained"
+                change = 100 * (item['before'] - item['triangles']) / max(1, item['before'])
+                row.metrics_summary = f"{item['before']} -> {item['triangles']} triangles ({change:.1f}% reduction) | {item['accepted']}/{item['detected']} reconstructed | {item['reduced']} reduced | {len(item['untreated'])} retained"
             job['imported'].add(component)
 
     def _read_worker_progress(self, job):

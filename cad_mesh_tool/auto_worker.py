@@ -82,7 +82,9 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
     objective = objective_name(profile.get('auto_objective'))
     fast = profile.get('auto_search', 'THOROUGH') == 'FAST'
     item['search'] = 'FAST' if fast else 'THOROUGH'
-    body = extract_component(source, partition['faces'], partition['reversed_faces'])
+    body = extract_component(source, partition['faces'], partition['reversed_faces'],
+                             index=source.get('_component_index'))
+    body.pop('_component_index', None)
     counts = topology(body['faces'])
     repair = None
     if profile.get('source_repair') and any(counts[k] for k in ('boundary', 'nonmanifold', 'winding', 'duplicates')):
@@ -93,6 +95,7 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
         except ValueError as error:
             item['source_repair'] = dict(refused=str(error))
         else:
+            body.pop('step_faces', None)
             item['source_repair'] = repair
             item['source_topology'] = counts
             # Every variant reports the repair and is never PASS on its own.
@@ -133,7 +136,9 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
         profile['epsilon_m'] = plan['auto_envelope_m']
         item.update(auto_reduction=profile['auto_reduction'], epsilon_m=profile['epsilon_m'])
     prepared.update(source_sha256=source_digest(body_text),
-                    profile={k: profile.get(k) for k in ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm', 'auto_reduction')})
+                    profile={k: profile.get(k) for k in ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm',
+                                                         'auto_reduction', 'adaptive_detection',
+                                                         'protect_bores', 'protect_walls')})
     features = prepared['discovery']['features']
     item['detected'] = len(features)
     choices = [(order,)+choice for order, choice in enumerate(variants(features))]
@@ -178,19 +183,24 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
                 raise ValueError('Auto variant did not pass final validation')
             plan = read(directory/'plan.json')['features']
             skipped = {s['feature'] for s in manifest['skipped_features']}
+            supported = set(manifest.get('supported_features', ()))
             untreated = [f['id'] for f in plan if f['id'] in skipped or
-                         (f['category'] != 'rectangular_hole' and
-                          decision(f['category'], operations, preserve) != 'REBUILD')]
+                         (f['id'] not in supported and decision(f['category'], operations, preserve) != 'REBUILD')]
             accepted = len(plan)-len(untreated)
             # User-protected features are intentionally untreated, not a finding.
             intended = set(manifest.get('user_protected_features', ()))
+            # A deliberately disabled support on a straight opening is informational.
+            if not operations['perimeter_loops']:
+                intended.update(f['id'] for f in plan if f['category'] == 'rectangular_hole')
             # A repaired source is never PASS: the cap or weld is not authored.
             partial = (manifest['partial'] or any(f not in intended for f in untreated)
                        or repair is not None)
             trial.update(status='REVIEW' if partial else 'PASS', triangles=manifest['final']['t'],
                          before=manifest['before']['t'], reduced=manifest['operation_results']['curves_reduced'],
                          accepted=accepted, detected=len(plan), skipped=len(skipped),
+                         unplanned=[i for i in untreated if i not in intended],
                          untreated=untreated, loops=manifest['operation_results']['perimeter_loops_created'],
+                         dimensions=len(manifest.get('dimension_checks', [])),
                          preserve_segments=preserve, partial=partial,
                          result_sha256=manifest['result_sha256'])
         except Exception as failure:
@@ -344,23 +354,41 @@ def process_body(root, source, profile, index, partition, checkpoint=None):
 
 def main(root):
     root = Path(root).resolve()
-    source, profile = read(root/'source.json'), read(root/'profile.json')
+    profile = read(root/'profile.json')
+    payload = (root/'source.json').read_bytes()
+    digest = profile.get('snapshot_digest')
+    if digest and hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError('Shared CAD snapshot changed')
+    source = json.loads(payload)
+    del payload
+    if source.get('unit_scale') != profile.get('unit_scale'):
+        raise ValueError('CAD snapshot and worker units differ')
     if profile['code_hash'] != code_hash():raise ValueError('Auto implementation changed since preparation')
     if (root/'auto_manifest.json').exists():raise FileExistsError('Auto run already started; use a new immutable directory')
-    partitions = solid_partitions(source['faces'], source['vertices'])
+    partitions = source.pop('auto_partitions', None)
+    if not digest or partitions is None:
+        partitions = solid_partitions(source['faces'], source['vertices'])
     partition_hash = hashlib.sha256(json.dumps(partitions, sort_keys=True).encode()).hexdigest()
     retry = profile.get('retry_component')
     if retry is not None and not 0 <= retry < len(partitions):raise ValueError('Source solid partition changed')
+    batch = profile.get('component_batch')
+    indices = batch or solid_order(partitions, retry)
+    if batch:
+        from cad_mesh_tool.solids import component_batches, component_index
+        if batch[0] != retry or batch not in component_batches(partitions):
+            raise ValueError('Unexpected solid batch')
+        if len(batch) > 1:
+            source['_component_index'] = component_index(source)
     report = dict(method='CAD_AUTO', complete=False, source_hash=profile['source_hash'],
                   code_hash=profile['code_hash'], partition_hash=partition_hash,
                   partitions=partitions, bodies=[],
-                  selected_components=[retry] if retry is not None else list(range(len(partitions))))
+                  selected_components=indices)
     publish(root, report)
     def checkpoint(item):
         report['active_body'] = item
         publish(root, report)
 
-    for index in solid_order(partitions, retry):
+    for index in indices:
         partition = partitions[index]
         print('AUTO_SOLID', index+1, len(partitions), flush=True)
         try:item = process_body(root, source, profile, index, partition, checkpoint)

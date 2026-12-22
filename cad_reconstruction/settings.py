@@ -23,6 +23,9 @@ class LCW_PG_CADResult(bpy.types.PropertyGroup):
     perimeter_summary: StringProperty()
     planar_summary: StringProperty()
     metrics_summary: StringProperty()
+    dimension_summary: StringProperty()
+    comparison_id: StringProperty()
+    comparison_size: IntProperty(default=0)
     reason: StringProperty()
     technical_reason: StringProperty()
     stage: StringProperty()
@@ -92,6 +95,15 @@ class LCW_PG_CADState(bpy.types.PropertyGroup):
         name="Sharp Angle", subtype="ANGLE", default=math.radians(60.0), min=0.0, max=math.pi,
         precision=1, description="Edges with a larger angle between faces are marked sharp",
     )
+    auto_protect_bores: BoolProperty(
+        name="Preserve Hole Dimensions", default=True,
+        description="Limit clear diameter loss of detected circular bores to 1% of the input opening")
+    auto_protect_walls: BoolProperty(
+        name="Preserve Sheet Thickness", default=True,
+        description="Coordinate matched concentric bends and check chord thickness within 5% of the fitted gap")
+    auto_adaptive_detection: BoolProperty(
+        name="Scale Detection to Solid", default=True,
+        description="Fit features relative to each solid size. Disable for legacy absolute detection tolerances")
     auto_reduction: FloatProperty(
         name="Curve Reduction", default=80.0, min=0.0, max=100.0, precision=1,
         description="0 keeps curve samples. Higher values simplify bends, corners and holes together. "

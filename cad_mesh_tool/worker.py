@@ -13,6 +13,7 @@ from cad_mesh_tool.detect import discover
 from cad_mesh_tool.rebuild import reconstruct
 from cad_mesh_tool.mesh_io import make_mesh, cleanup
 from cad_mesh_tool.validate import validate
+from cad_mesh_tool.dimensions import verify_mesh
 from cad_mesh_tool.straight_walls import cleanup_straight_walls
 from cad_mesh_tool.diagnostics import add_review_groups, vertex_maps
 from cad_mesh_tool.errors import GeometricConflict, StageRejected
@@ -72,7 +73,9 @@ def validated_candidate(
             and not profile.get('preserve_curve_segmentation')):
         from cad_mesh_tool.revolved import simplify
 
-        proposal = simplify(source, profile['epsilon_m'], profile.get('auto_reduction'))
+        proposal = simplify(source, profile['epsilon_m'], profile.get('auto_reduction'),
+                            protect_bores=profile.get('protect_bores', True),
+                            protect_walls=profile.get('protect_walls', True))
         if proposal:
             try:
                 return _validated_candidate_once(
@@ -178,6 +181,7 @@ def _validated_candidate_once(
             error = GeometricConflict('Checkpoint validation failed: ' + str(validation['checks']))
             error.candidate_validation = validation
             raise error
+        validation['dimension_checks'] = verify_mesh(candidate, mesh, origin, source, features)
         return candidate, mesh, origin, validation
     except Exception:
         bpy.data.meshes.remove(mesh)
@@ -246,7 +250,10 @@ def source_intersections_report(source):
 
 def discover_features(source, profile):
     print('DISCOVER', flush=True)
-    plan = discover(
+    from cad_mesh_tool.detect import discover_relative
+
+    detector = discover_relative if ('auto_reduction' in profile and profile.get('adaptive_detection', True)) else discover
+    plan = detector(
         source['vertices'],
         source['faces'],
         profile['epsilon_m'],
@@ -256,7 +263,15 @@ def discover_features(source, profile):
     if 'auto_reduction' in profile:
         from cad_mesh_tool.auto_policy import apply_curve_reduction
 
+        from cad_mesh_tool.dimensions import plan_dimensions
+
+        if source.get('step_faces'):
+            from cad_mesh_tool.step_profiles import use_cylinders
+
+            use_cylinders(source, plan)
         plan['auto_envelope_m'] = apply_curve_reduction(plan['features'], profile['auto_reduction'])
+        plan_dimensions(plan['features'], profile.get('protect_bores', True),
+                        profile.get('protect_walls', True))
     return plan
 
 
@@ -297,6 +312,8 @@ def main(root, state=None, prepared=None):
     source_text = (root / 'source.json').read_text(encoding='utf-8')
     source = json.loads(source_text)
     profile = json.loads((root / 'profile.json').read_text(encoding='utf-8'))
+    if source.get('unit_scale') != profile.get('unit_scale'):
+        raise ValueError('CAD snapshot and worker units differ')
     if profile['code_hash'] != code_hash():
         raise ValueError('Implementation changed since prepare_selected')
     if (root / 'manifest.json').exists():
@@ -310,7 +327,8 @@ def main(root, state=None, prepared=None):
         with open(profile['prepared_path'], 'rb') as stream:
             prepared = pickle.load(stream)
     if prepared is not None:
-        detection_keys = ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm', 'auto_reduction')
+        detection_keys = ('epsilon_m', 'hole_detail_factor', 'hole_epsilon_mm', 'auto_reduction',
+                          'adaptive_detection', 'protect_bores', 'protect_walls')
         if prepared.get('source_sha256') != source_digest(source_text) or any(
             prepared.get('profile', {}).get(k) != profile.get(k) for k in detection_keys
         ):
@@ -443,7 +461,9 @@ def main(root, state=None, prepared=None):
         attempt,
         dispose,
         screen_attempt=screen_attempt,
-        plan_profiles=lambda fs: shared_plans(source, fs, profile['epsilon_m']),
+        plan_profiles=lambda fs: shared_plans(
+            source, [f for f in fs if 'wall_partner' not in f and not f.get('protect_bore')],
+            profile['epsilon_m']),
         preserve_curve_segmentation=preserve_curve_segmentation,
     )
     for item in skipped:
@@ -525,6 +545,8 @@ def main(root, state=None, prepared=None):
             raise StageRejected(f'{name} validation failed: {checked["checks"]}')
         if checked['sliver_count'] > validation_final['sliver_count']:
             raise StageRejected(f'{name} introduced extremely thin triangles')
+        checked['dimension_checks'] = verify_mesh(
+            candidate, proposed, origin, source, discovery['features'], proposed_remap)
         return checked, proposed_perimeters
 
     if operations['background_cleanup']:
@@ -761,6 +783,10 @@ def main(root, state=None, prepared=None):
         exact_seams=source.get('exact_seams'),
         actual_feature_segments=candidate.get('actual_feature_segments', []),
         shared_profiles=candidate.get('shared_profiles', []),
+        dimension_checks=validation_final.get('dimension_checks', []),
+        sampled_max_mm=max(v['max_mm'] for v in validation_final['distance'].values()),
+        supported_features=sorted({p['feature_id'] for p in final_perimeters
+                                   if p.get('ids') and p.get('feature_id') is not None}),
         revolved=candidate.get('revolved'),
         segment_backoffs=candidate.get('segment_backoffs', []),
         reversed_source_interface_faces=source.get('reversed_source_faces', []),
@@ -885,6 +911,13 @@ def main(root, state=None, prepared=None):
     if source.get('exact_seams'):
         lines.append(f"Rejoined {source['exact_seams']['merged_vertices']} split vertices "
                      "on exactly matching boundary edges of the working copy.")
+    for check in manifest['dimension_checks']:
+        if 'bore_before_mm' in check:
+            lines.append(f"Bore {check['feature']} clear diameter "
+                         f"{check['bore_before_mm']:.5f} -> {check['bore_after_mm']:.5f} mm.")
+        else:
+            lines.append(f"Wall {check['feature']}/{check['partner']} nominal {check['thickness_mm']:.5f} mm, "
+                         f"maximum chord thickness error {check['error_mm']:.5f} mm.")
     if validation_final.get('inherited_sliver_count'):
         lines.append(f"{validation_final['inherited_sliver_count']} extremely thin source triangle(s) "
                      "kept unchanged; not counted as a reconstruction finding.")

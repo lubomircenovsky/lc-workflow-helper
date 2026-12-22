@@ -35,6 +35,11 @@ def import_solids(context, solids, name):
                 raise ValueError(f'Blender rejected STEP solid {index}')
             mesh.attributes.new('cad_step_face', 'INT', 'FACE').data.foreach_set('value', solid['face_ids'])
             mesh['cad_step_surfaces'] = json.dumps(solid['surface_types'])
+            if solid.get('cylinders_mm'):
+                local = {key: dict(origin=(np.asarray(c['origin']) / scale - center).tolist(),
+                                   radius=c['radius'] / scale, axis=c['axis'])
+                         for key, c in solid['cylinders_mm'].items()}
+                mesh['cad_step_cylinders'] = json.dumps(local)
             obj = bpy.data.objects.new(mesh.name, mesh)
             objects.append(obj)
             obj.location = center

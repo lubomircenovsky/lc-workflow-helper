@@ -109,6 +109,8 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
             hint = (f"Target: {math.ceil(math.tau / step - 1e-8)} sides per circle, "
                     f"{math.ceil(math.pi / (2 * step) - 1e-8)} per quarter turn."
                     if step else "Keep original curve samples.")
+            if state.auto_protect_bores and step:
+                hint += " Protected bores may keep more sides."
             hint += (" Editable prefers support loops." if state.auto_objective == "EDITABLE"
                      else " Lightweight can omit support loops.")
             for line in ui_text.lines(hint):
@@ -196,6 +198,9 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
             controls.enabled = not busy
             if auto:
                 controls.row(align=True).prop(state, "auto_search", expand=True)
+                controls.prop(state, "auto_protect_bores")
+                controls.prop(state, "auto_protect_walls")
+                controls.prop(state, "auto_adaptive_detection")
                 controls.prop(state, "auto_revolved_profiles")
                 controls.prop(state, "auto_source_repair")
                 controls.prop(state, "run_root")
@@ -277,7 +282,14 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
                 continue
             if item.status == "RUNNING":
                 result_box.label(text=item.stage or "Working")
-            for detail in (item.perimeter_summary, item.planar_summary):
+            if item.comparison_id and item.source and item.output:
+                compare = result_box.row(align=True)
+                compare.enabled = not running and not state.cleanup_running
+                for mode, label in (("SOURCE", "Original"), ("OUTPUT", "Result"), ("SWAP", "Compare")):
+                    button = compare.operator("lcw.cad_compare", text=label)
+                    button.result_index = index
+                    button.mode = mode
+            for detail in (item.perimeter_summary, item.dimension_summary, item.planar_summary):
                 if detail:
                     for line in ui_text.lines(detail):
                         result_box.label(text=line)

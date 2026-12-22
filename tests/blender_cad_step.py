@@ -33,13 +33,25 @@ try:
             assert len(bpy.data.meshes) == before
         objects = import_solids(bpy.context, solids, 'STEP')
         bpy.context.view_layer.update()
+        from LC_workflow_addon.cad_mesh_tool.worker import discover_features
+        matched = 0
         for obj, solid in zip(objects, solids, strict=True):
             snapshot = capture(obj)
             assert not source_intersections_report(snapshot)['intersections'], obj.name
+            if solid.get('cylinders_mm'):
+                plan = discover_features(snapshot, dict(epsilon_m=.0004, auto_reduction=80))
+                matched += plan.get('step_cylinders', 0)
+                obj.scale.x = 2.
+                bpy.context.view_layer.update()
+                assert 'step_faces' not in capture(obj)
+                obj.scale.x = 1.
+                bpy.context.view_layer.update()
             assert json.loads(obj.data['cad_step_surfaces']) == solid['surface_types']
             assert [x.value for x in obj.data.attributes['cad_step_face'].data] == solid['face_ids']
             for v, point in zip(snapshot['vertices'], solid['vertices_mm'], strict=True):
                 assert max(abs(1000 * a - b) for a, b in zip(v, point)) < .001
+        if any(s.get('cylinders_mm') for s in solids):
+            print('Analytic STEP cylinders', matched)
         print('PASS blender_cad_step', len(objects))
 finally:
     addon.unregister()

@@ -31,6 +31,7 @@ def mesh_solid(solid, deflection):
     if not mesher.IsDone():
         raise ValueError('Open CASCADE could not tessellate the solid')
     points, parents, triangles, surfaces, owners = [], [], [], [], []
+    cylinders = {}
     edge_ids = TopTools_IndexedMapOfShape()
     edges = {}
 
@@ -67,7 +68,13 @@ def mesh_solid(solid, deflection):
                 if math.dist(points[i], points[j]) > 1e-5:
                     raise ValueError('Inconsistent STEP edge coordinates')
                 parents[root(i)] = root(j)
-        surfaces.append(BRepAdaptor_Surface(face).GetType().name.removeprefix('GeomAbs_'))
+        surface = BRepAdaptor_Surface(face)
+        surfaces.append(surface.GetType().name.removeprefix('GeomAbs_'))
+        if surfaces[-1] == 'Cylinder':
+            cylinder = surface.Cylinder()
+            cylinders[str(len(surfaces) - 1)] = dict(
+                origin=cylinder.Location().Coord(), axis=cylinder.Axis().Direction().Coord(),
+                radius=cylinder.Radius())
         for i in range(1, mesh.NbTriangles() + 1):
             tri = [base + v for v in mesh.Triangle(i).Get()]
             triangles.append(tri[::-1] if face.Orientation() == TopAbs_REVERSED else tri)
@@ -85,7 +92,7 @@ def mesh_solid(solid, deflection):
         face_ids.append(owner)
     if set(face_ids) != set(range(len(surfaces))):
         raise ValueError('A STEP face collapsed during tessellation')
-    return dict(vertices_mm=vertices, triangles=faces, surface_types=surfaces, face_ids=face_ids)
+    return dict(vertices_mm=vertices, triangles=faces, surface_types=surfaces, face_ids=face_ids, cylinders_mm=cylinders)
 
 
 def read_step(path, deflection):

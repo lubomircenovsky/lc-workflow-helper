@@ -63,7 +63,7 @@ def variants(features):
 def fast_complete(trial, objective):
     preferred = 'full_loops' if objective == 'EDITABLE' else 'full'
     return (trial['variant'] == preferred and trial['status'] == 'PASS'
-            and not trial['untreated'] and trial['triangles'] < trial['before']
+            and not trial.get('unplanned', trial['untreated']) and trial['triangles'] < trial['before']
             and (objective != 'EDITABLE' or trial['loops'] > 0))
 
 

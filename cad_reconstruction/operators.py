@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, IntProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty
 
 from . import jobs, problem_select, status_overlay, ui_text, analysis_jobs
 
@@ -310,6 +310,56 @@ class LCW_OT_cad_select_source(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class LCW_OT_cad_compare(bpy.types.Operator):
+    bl_idname = "lcw.cad_compare"
+    bl_label = "Compare CAD Reconstruction"
+    bl_description = "Switch between the original and the complete validated set in this view layer"
+    bl_options = {"REGISTER", "UNDO"}
+
+    result_index: IntProperty(min=0)
+    mode: EnumProperty(items=(("SOURCE", "Original", ""), ("OUTPUT", "Result", ""),
+                              ("SWAP", "Compare", "Switch between original and result")), default="SWAP")
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and not context.scene.lcw_cad_reconstruction.running
+
+    def execute(self, context):
+        rows = context.scene.lcw_cad_reconstruction.results
+        if self.result_index >= len(rows):
+            return {"CANCELLED"}
+        row = rows[self.result_index]
+        source = row.source
+        if not source or not row.comparison_id:
+            return {"CANCELLED"}
+        outputs = [r.output for r in rows if r.comparison_id == row.comparison_id and r.source == source]
+        layer = context.view_layer
+        if (len(outputs) != row.comparison_size or
+                any(not obj or obj.name not in layer.objects for obj in [source, *outputs])):
+            self.report({"WARNING"}, "A comparison object is missing from this view layer")
+            return {"CANCELLED"}
+        original = self.mode == "SOURCE" or (self.mode == "SWAP" and not source.visible_get())
+        show, hide = ([source], outputs) if original else (outputs, [source])
+        previous = [obj.hide_get() for obj in show]
+        for obj in show:
+            obj.hide_set(False)
+        if not all(obj.visible_get() for obj in show):
+            for obj, hidden in zip(show, previous):
+                obj.hide_set(hidden)
+            self.report({"WARNING"}, "Enable the comparison collections first")
+            return {"CANCELLED"}
+        active = layer.objects.active in hide
+        selected = any(obj.select_get() for obj in hide)
+        for obj in hide:
+            obj.hide_set(True)
+        target = source if original else row.output
+        if selected:
+            target.select_set(True)
+        if active:
+            layer.objects.active = target
+        return {"FINISHED"}
+
+
 class LCW_OT_cad_object_colors(bpy.types.Operator):
     bl_idname = "lcw.cad_object_colors"
     bl_label = "Show CAD Status Colors"
@@ -414,6 +464,7 @@ CLASSES = (
     LCW_OT_cad_reconstruct,
     LCW_OT_cad_cancel,
     LCW_OT_cad_select_source,
+    LCW_OT_cad_compare,
     LCW_OT_cad_object_colors,
     LCW_OT_cad_hide_object_colors,
     LCW_OT_cad_open_run,

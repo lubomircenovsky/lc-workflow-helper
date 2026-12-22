@@ -115,6 +115,7 @@ def repair_collinear_faces(snapshot):
                     triangle_polygons=list(range(len(result))), materials=materials,
                     source_face_ids=source_ids,
                     normals=[normal.tolist() for normal in face_normals(v, result) for _ in range(3)])
+    repaired.pop('step_faces', None)  # Face ownership changed.
     if roles is not None:
         repaired['cad_roles'] = new_roles
     if locked:

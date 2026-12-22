@@ -140,7 +140,37 @@ def solid_partitions(faces, vertices):
     return sorted(result, key=lambda item: item['faces'][0])
 
 
-def extract_component(snapshot, face_ids, reversed_faces=()):
+def component_batches(partitions):
+    """Amortize Blender startup on fragmented imports. Keep large solids independent."""
+    batches = []
+    pending = []
+    for i, part in enumerate(partitions):
+        small = len(partitions) > 8 and len(part['faces']) <= 64
+        if not small or len(pending) >= 32:
+            if pending:
+                batches.append(pending)
+                pending = []
+        if small:
+            pending.append(i)
+        else:
+            batches.append([i])
+    if pending:
+        batches.append(pending)
+    return batches
+
+
+def component_index(snapshot):
+    """Index loop ranges and triangle ownership once per batch."""
+    offsets = [0]
+    for face in snapshot['faces']:
+        offsets.append(offsets[-1] + len(face))
+    triangles = [[] for _ in snapshot['faces']]
+    for i, fi in enumerate(snapshot['triangle_polygons']):
+        triangles[fi].append(i)
+    return offsets, triangles, snapshot['triangle_polygons']
+
+
+def extract_component(snapshot, face_ids, reversed_faces=(), index=None):
     face_ids = sorted(face_ids)
     selected = set(face_ids)
     reversed_faces = set(reversed_faces)
@@ -148,25 +178,31 @@ def extract_component(snapshot, face_ids, reversed_faces=()):
         raise ValueError('Reversed interface faces must belong to the selected solid')
     ids = sorted({vi for fi in face_ids for vi in snapshot['faces'][fi]})
     mapping = {vi: index for index, vi in enumerate(ids)}
-    triangle_faces = {tuple(sorted(face)): fi for fi, face in enumerate(snapshot['faces']) if len(face)==3}
-    # Capture carries polygon indices to avoid guessing triangulation ownership.
-    polygon_ids = snapshot.get('triangle_polygons')
-    if polygon_ids is None:
+    if index is None and snapshot.get('triangle_polygons') is not None:
+        index = component_index(snapshot)
+    if index is None:
+        triangle_faces = {tuple(sorted(face)): fi for fi, face in enumerate(snapshot['faces']) if len(face)==3}
         polygon_ids = [triangle_faces.get(tuple(sorted(tri))) for tri in snapshot['triangles']]
         if any(fi is None for fi in polygon_ids):
             raise ValueError('Missing triangle polygon map for solid extraction')
-    normals, offset = [], 0
-    for fi, face in enumerate(snapshot['faces']):
-        if fi in selected:
-            normals.extend(snapshot['normals'][offset:offset+len(face)])
-        offset += len(face)
+        index = component_index(dict(snapshot, triangle_polygons=polygon_ids))
+    offsets, owned, polygon_ids = index
+    normals = [n for fi in face_ids for n in snapshot['normals'][offsets[fi]:offsets[fi+1]]]
+    triangles = []
+    for ti in sorted(i for fi in face_ids for i in owned[fi]):
+        tri = snapshot['triangles'][ti]
+        if reversed_faces and polygon_ids[ti] in reversed_faces:
+            tri = tri[::-1]
+        triangles.append([mapping[vi] for vi in tri])
     result = dict(snapshot, vertices=[snapshot['vertices'][vi] for vi in ids],
                   faces=[[mapping[vi] for vi in (snapshot['faces'][fi][::-1] if fi in reversed_faces else snapshot['faces'][fi])] for fi in face_ids],
                   materials=[snapshot['materials'][fi] for fi in face_ids], normals=normals,
-                  triangles=[[mapping[vi] for vi in (tri[::-1] if fi in reversed_faces else tri)] for tri,fi in zip(snapshot['triangles'],polygon_ids) if fi in selected],
+                  triangles=triangles,
                   sharp_edges=[[mapping[a],mapping[b]] for a,b in snapshot.get('sharp_edges',[]) if a in mapping and b in mapping],
                   source_vertex_ids=ids, source_face_ids=face_ids)
     result.pop('triangle_polygons',None)
+    if 'step_faces' in snapshot:
+        result['step_faces'] = [snapshot['step_faces'][i] for i in face_ids]
     if 'source_vertex_groups' in snapshot:
         groups = [snapshot['source_vertex_groups'][i] for i in ids]
         result['source_vertex_groups'] = groups

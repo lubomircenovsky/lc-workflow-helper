@@ -45,7 +45,7 @@ def _classify(height, radius):
     return 'revolved_profile'
 
 
-def simplify(source, epsilon, reduction=None):
+def simplify(source, epsilon, reduction=None, *, protect_bores=True, protect_walls=True):
     """Contract common angular stations, keeping axial and radial samples fixed.
 
     Only used on unclaimed whole solids. Nonuniform rings, disconnected fans,
@@ -82,6 +82,24 @@ def simplify(source, epsilon, reduction=None):
         return None
     else:
         minimum = segment_count(float(max(radii)), math.tau, full=True, epsilon=epsilon)
+    if reduction is not None and (protect_bores or protect_walls):
+        # Annular sections may have an inner return and different phases.
+        # This fallback only removes existing stations and cannot rephase a ring.
+        from .dimensions import bore_segments, MAX_WALL_ERROR
+
+        theta = np.arctan2(*(points @ basis(axis).T)[:, [1, 0]].T)
+        stations = defaultdict(list)
+        for row in rows:
+            stations[round(float(z[row[0]]), 5)].append(row)
+        for group in stations.values():
+            if len(group) < 2:
+                continue
+            if protect_bores:
+                minimum = max(minimum, bore_segments(n))
+            if protect_walls:
+                minimum = max(minimum, math.ceil(math.pi / math.acos(1 - MAX_WALL_ERROR)))
+                if any(np.max(abs(theta[row] - theta[group[0]])) > 1e-5 for row in group[1:]):
+                    return None
     target = next((k for k in range(minimum, n) if n % k == 0), None)
     if target is None:
         return None

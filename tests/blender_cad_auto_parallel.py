@@ -74,6 +74,11 @@ try:
         sources = {(run / 'source.json').read_bytes() for run in runs}
         assert len(sources) == 1, 'every solid reads the same immutable snapshot'
         assert fingerprint(obj) == before
+        assert obj.hide_get() and len({r.comparison_id for r in rows}) == 1
+        assert bpy.ops.lcw.cad_compare(result_index=0, mode='SOURCE') == {'FINISHED'}
+        assert not obj.hide_get() and all(r.output.hide_get() for r in rows)
+        assert bpy.ops.lcw.cad_compare(result_index=0, mode='SWAP') == {'FINISHED'}
+        assert obj.hide_get() and all(not r.output.hide_get() for r in rows)
     print('PASS blender_cad_auto_parallel')
 finally:
     addon.unregister()

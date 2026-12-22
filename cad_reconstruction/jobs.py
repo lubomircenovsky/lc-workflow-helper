@@ -197,6 +197,17 @@ def _result_record(state, source, run_dir, status, reason="", stage="", output=N
         row.perimeter_summary += f" | Gap {min(gaps):.2f}–{max(gaps):.2f} mm"
         if reduced:
             row.perimeter_summary += f" ({reduced} reduced to fit)"
+    checks = (manifest or {}).get("dimension_checks", ())
+    bores = [abs(c["bore_before_mm"] - c["bore_after_mm"]) for c in checks if "bore_before_mm" in c]
+    walls = [c["error_mm"] for c in checks if "error_mm" in c]
+    details = []
+    if bores:
+        details.append(f"Clear diameter, {len(bores)} tested, max change {max(bores):.4f} mm")
+    if walls:
+        details.append(f"Wall thickness, {len(walls)} pairs, max error {max(walls):.4f} mm")
+    if (manifest or {}).get("sampled_max_mm") is not None:
+        details.append(f"Max sampled deviation {manifest['sampled_max_mm']:.4f} mm")
+    row.dimension_summary = " | ".join(details)
     row.planar_summary = (
         f"Planar cleanup: {operation_results['planar_edges_removed']} edges removed; "
         f"ngons {operation_results['ngons_before']} -> {operation_results['ngons_after']}"
@@ -280,7 +291,7 @@ def _same_position(a, b):
 
 def show_latest_results(state, offset, view_layer, incomplete=()):
     """Only replace visibility for a complete, still-current set of solids."""
-    if (not state.hide_previous_results or bpy.context.mode != 'OBJECT'
+    if (bpy.context.mode != 'OBJECT'
             or bpy.context.scene != state.id_data or bpy.context.view_layer != view_layer):
         return
     view_layer.update()
@@ -301,6 +312,13 @@ def show_latest_results(state, offset, view_layer, incomplete=()):
         outputs = [row.output for row in rows]
         source_hash = fingerprint(source)
         if any(obj.get("cad_source_hash") != source_hash for obj in outputs):
+            continue
+        # Only complete validated sets can replace the original in comparison mode.
+        comparison = uuid.uuid4().hex
+        for row in rows:
+            row.comparison_id = comparison
+            row.comparison_size = len(rows)
+        if not state.hide_previous_results:
             continue
         by_solid = {obj.get("cad_component_index", 0): obj for obj in outputs}
         replacements = {source: outputs[0]}
