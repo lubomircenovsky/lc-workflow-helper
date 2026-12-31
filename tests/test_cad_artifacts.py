@@ -1,8 +1,12 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+# Discovery from the workspace root puts only tests/ on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cad_mesh_tool.artifacts import publish_json
 

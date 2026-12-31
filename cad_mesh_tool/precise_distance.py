@@ -81,7 +81,8 @@ def distance_index(triangles):
     return low, high, tree
 
 
-def accurate_distances(points,triangles,bvh,index=None):
+def accurate_distances(points,triangles,bvh,index=None,enough=None):
+    """``enough`` (one limit per point) keeps the distance to the first triangle found where that already satisfies it."""
     from mathutils import Vector
     low, high, tree = index if index is not None else distance_index(triangles)
     values=np.full(len(points),np.inf,dtype=float)
@@ -96,7 +97,10 @@ def accurate_distances(points,triangles,bvh,index=None):
             batch = points[ids]
             nearest = np.asarray([bvh.find_nearest(Vector(point))[2] for point in batch], dtype=int)
             upper = point_triangles_squared(batch, triangles[nearest])
-            values[ids] = _tree_squared(batch, triangles, low, high, tree, upper)
+            values[ids] = upper
+            open_ = np.ones(len(ids), dtype=bool) if enough is None else np.sqrt(upper) > enough[ids]
+            if open_.any():
+                values[ids[open_]] = _tree_squared(batch[open_], triangles, low, high, tree, upper[open_])
         return np.sqrt(values)
     # Keep the exact float64 candidate test, but avoid thousands of tiny NumPy calls.
     for start in range(0,len(points),16):

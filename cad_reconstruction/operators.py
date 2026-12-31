@@ -9,7 +9,7 @@ from pathlib import Path
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty
 
-from . import jobs, problem_select, status_overlay, ui_text, analysis_jobs
+from . import jobs, problem_faces, problem_select, status_overlay, ui_text, analysis_jobs
 
 
 class LCW_OT_cad_analyze(bpy.types.Operator):
@@ -136,6 +136,8 @@ class LCW_OT_cad_reconstruct(bpy.types.Operator):
 
     retry_index: IntProperty(default=-1)
     preserve_nonmanifold: BoolProperty(default=False, options={"HIDDEN"})
+    # SKIP_SAVE: the next run must not inherit this one-off choice.
+    open_repair: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
     _timer = None
     _job = None
 
@@ -148,6 +150,10 @@ class LCW_OT_cad_reconstruct(bpy.types.Operator):
 
     @classmethod
     def description(cls, _context, properties):
+        if getattr(properties, "open_repair", False):
+            return ("Retry only this solid once and close its planar open boundaries on a copy. "
+                    "This may also fill intentional openings: inspect the result, which is always Review. "
+                    "Run Settings and the source stay unchanged")
         if getattr(properties, "preserve_nonmanifold", False):
             return ("Try safe regions of a non-manifold mesh. Bad edges stay unchanged; "
                     "may take minutes. Output needs manual review. Source stays unchanged")
@@ -158,6 +164,8 @@ class LCW_OT_cad_reconstruct(bpy.types.Operator):
         auto = state.workflow_mode == 'AUTO'
         source = None
         retry_component = None
+        if self.open_repair and self.retry_index < 0:
+            raise ValueError("Open repair needs a failed Auto result")
         if self.retry_index >= 0:
             if self.retry_index >= len(state.results):
                 raise ValueError("Retry result no longer exists")
@@ -165,14 +173,21 @@ class LCW_OT_cad_reconstruct(bpy.types.Operator):
             auto = row.execution_mode == 'AUTO'
             if row.status == "PASS" or row.source is None:
                 raise ValueError("Retry requires a failed source object")
+            if self.open_repair and not problem_faces.can_retry_open_repair(row):
+                raise ValueError("Open repair is not available for this result")
             source = row.source
             if (auto or state.separate_solids) and row.component_index>=0:
                 retry_component=row.component_index
             if auto and row.auto_run_dir:
                 from ..cad_mesh_tool.mesh_io import fingerprint
                 old_profile=json.loads((Path(row.auto_run_dir)/'profile.json').read_text(encoding='utf8'))
-                if fingerprint(source)!=old_profile['source_hash']:
+                source_hash=fingerprint(source)
+                if source_hash!=old_profile['source_hash']:
                     raise ValueError('Source changed since Auto partitioning; start a new reconstruction')
+                if self.open_repair:
+                    from ..cad_mesh_tool.api import code_hash
+                    problem_faces.check_open_repair(row,source_hash,code_hash(),
+                                                    context.scene.unit_settings.scale_length)
             if row.preserve_nonmanifold:
                 self.preserve_nonmanifold = True
         objects = jobs.sources(context, state, source, auto=auto)
@@ -182,6 +197,9 @@ class LCW_OT_cad_reconstruct(bpy.types.Operator):
             if context.mode != 'OBJECT' or not math.isfinite(scale) or scale <= 0:
                 raise ValueError('Auto requires Object Mode and positive scene unit scale')
             self._job=auto_jobs.AutoBatch(context,objects,auto_jobs.run_root(state),retry_component)
+            if self.open_repair:
+                # Only this batch; workers start later, in step(). The scene option stays as it is.
+                self._job.controls=dict(self._job.controls,source_repair=True)
             jobs.ACTIVE_JOB=self._job
             state.running=True
             state.progress=f'Queued {len(objects)} Auto source object(s)'

@@ -13,6 +13,7 @@ from .intersections import intersections
 # Longest edge / corresponding altitude. Extremely thin positive-area
 # triangles can survive winding checks after Blender tessellates an n-gon.
 SLIVER_RATIO = 10_000
+MAX_FAILED_SAMPLES = 200  # Listed in the report, the worst first.
 # An inherited sliver may become at most this much thinner (Qout / Qin of
 # its own source triangle); a larger growth is a reconstruction defect.
 INHERITED_SLIVER_GROWTH = 1.05
@@ -91,6 +92,8 @@ def point_limits(points, epsilon, regions):
     limits = np.full(len(points), epsilon, dtype=float)
     for region in regions:
         budget = region['hole_deviation_m']
+        if 'surface' in region:
+            continue
         local = (points - np.asarray(region['origin'])) @ np.asarray(region['frame']).T
         radial = np.linalg.norm(local[:, :2] - region['center'], axis=1)
         # Only the cylindrical hole and its changed rim neighborhood receive
@@ -101,7 +104,44 @@ def point_limits(points, epsilon, regions):
             & (local[:, 2] <= region['hi'] + budget)
         )
         limits[mask] = budget
-    return limits
+    band = np.full(len(points), np.inf)
+    for region in regions:
+        if 'surface' in region:
+            near, budgets = _on_band(points, region)
+            band[near] = np.minimum(band[near], budgets)
+    return np.where(np.isfinite(band), np.maximum(limits, band), limits)
+
+
+def _on_band(points, region):
+    """Indices and budgets of points on a face that touches a band.
+
+    ``region['band']`` lists (budget, reach, triangles) of its parts. The nearest part
+    decides, the strictest of several equally near, and the point must lie
+    within its reach. A flat end keeps epsilon except where its outline was trimmed.
+    """
+    surface, parts = np.asarray(region['surface']), region['band']
+    corners, reach = np.concatenate([np.asarray(part) for *_, part in parts]), max(reach for _, reach, _ in parts)
+    ids = np.flatnonzero(((points >= corners.min((0, 1)) - reach) & (points <= corners.max((0, 1)) + reach)).all(1))
+
+    def distances(triangles):
+        if not len(ids) or not len(triangles):
+            return np.full(len(ids), np.inf)
+        return accurate_distances(points[ids], triangles, _tree(triangles), distance_index(triangles))
+
+    ids = ids[distances(surface) <= 1e-9]
+    ids = ids[(distances(np.asarray(region['flat'])) > 1e-9) | (distances(np.asarray(region['trims'])) <= 1e-9)]
+    best, budgets, reaches = np.full(len(ids), np.inf), np.zeros(len(ids)), np.zeros(len(ids))
+    for budget, reach, part in sorted(parts, key=lambda item: item[0]):
+        found = distances(np.asarray(part))
+        nearer = found < best - 1e-9
+        best[nearer], budgets[nearer], reaches[nearer] = found[nearer], budget, reach
+    keep = best <= reaches
+    return ids[keep], budgets[keep]
+
+
+def _tree(triangles):
+    return BVHTree.FromPolygons([Vector(x) for x in triangles.reshape(-1, 3)],
+                                np.arange(3 * len(triangles)).reshape(-1, 3).tolist(), all_triangles=True)
 
 
 def _surface(v, t):
@@ -110,8 +150,11 @@ def _surface(v, t):
     return triangles, bvh, distance_index(triangles)
 
 
-def distance(points, v, t, epsilon=None, regions=(), center=None, surface=None):
-    d = accurate_distances(points, *(surface if surface is not None else _surface(v, t)))
+def distance(points, v, t, epsilon=None, regions=(), center=None, surface=None, screening=False):
+    limits = None if epsilon is None else point_limits(points + center, epsilon, regions)
+    # Screening needs the decision and the failed samples; within the limit an upper bound is enough.
+    d = accurate_distances(points, *(surface if surface is not None else _surface(v, t)),
+                           enough=limits if screening else None)
     result = dict(
         max_mm=float(d.max() * 1000),
         p95_mm=float(np.percentile(d, 95) * 1000),
@@ -120,8 +163,9 @@ def distance(points, v, t, epsilon=None, regions=(), center=None, surface=None):
         worst_sample_centered_m=np.asarray(points[int(np.argmax(d))]).tolist(),
     )
     if epsilon is not None:
-        limits = point_limits(points + center, epsilon, regions)
+        failed = np.flatnonzero(d > limits)
         result.update(
+            failed_samples_centered_m=np.asarray(points)[failed[np.argsort(-(d / limits)[failed])][:MAX_FAILED_SAMPLES]].tolist(),
             within_limits=bool(np.all(d <= limits)),
             max_budget_ratio=float(np.max(d / limits)),
             worst_budget_sample_centered_m=np.asarray(points[int(np.argmax(d / limits))]).tolist(),
@@ -145,6 +189,7 @@ def validate(
     hole_deviation_regions=(),
     locked_cycles=(),
     cache=None,
+    screening=False,
 ):
     started = time.perf_counter()
     mesh.calc_loop_triangles()
@@ -171,7 +216,7 @@ def validate(
     if cache.get('source') != source_key:
         cache.clear()
         cache.update(source=source_key, surface=_surface(v, t), samples={})
-    key = (w.tobytes(), u.tobytes(), sample_count, epsilon, json.dumps(hole_deviation_regions))
+    key = (w.tobytes(), u.tobytes(), sample_count, epsilon, json.dumps(hole_deviation_regions), screening)
     if cache.get('key') == key:
         isect, forward, backward = cache['queries']
         timings.update(intersections_seconds=0., source_to_result_seconds=0.,
@@ -183,11 +228,12 @@ def validate(
         phase = time.perf_counter()
         if sample_count not in cache['samples']:
             cache['samples'][sample_count] = samples(v, t, ba, sample_count)
-        forward = distance(cache['samples'][sample_count], w, u, epsilon, hole_deviation_regions, center)
+        forward = distance(cache['samples'][sample_count], w, u, epsilon, hole_deviation_regions, center,
+                           screening=screening)
         timings['source_to_result_seconds'] = time.perf_counter() - phase
         phase = time.perf_counter()
         backward = distance(samples(w, u, aa, sample_count), v, t, epsilon,
-                            hole_deviation_regions, center, cache['surface'])
+                            hole_deviation_regions, center, cache['surface'], screening)
         timings['result_to_source_seconds'] = time.perf_counter() - phase
         cache.update(key=key, queries=(isect, forward, backward))
     annulus = stats(aq[labels == 'PERIMETER_RING'])
@@ -260,6 +306,11 @@ def validate(
         no_detected_intersections=not isect['intersections'],
         sampled_distance=forward['within_limits'] and backward['within_limits'],
     )
+    if snapshot.get('self_union'):
+        from .self_union import _shape
+
+        # A repaired copy may hold point contacts, which a later step could join again.
+        checks['shells_and_fans_unchanged'] = _shape(f) == _shape(snapshot['faces'])
     if protection is None:
         checks['closed_oriented'] = not any(
             top[k] for k in ('boundary', 'nonmanifold', 'winding', 'duplicates')

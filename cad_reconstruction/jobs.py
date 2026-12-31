@@ -16,6 +16,7 @@ from ..cad_mesh_tool.mesh_io import fingerprint, topology_problem, source_topolo
 from ..cad_mesh_tool.solids import solid_partitions
 from ..cad_mesh_tool.operations import DEFAULTS, normalize
 from ..cad_mesh_tool.processes import kill_tree
+from ..cad_mesh_tool.quality import describe as describe_quality
 
 
 ACTIVE_JOB = None
@@ -196,7 +197,9 @@ def _result_record(state, source, run_dir, status, reason="", stage="", output=N
         reduced = operation_results.get("perimeter_clearances_reduced", 0)
         row.perimeter_summary += f" | Gap {min(gaps):.2f}–{max(gaps):.2f} mm"
         if reduced:
-            row.perimeter_summary += f" ({reduced} reduced to fit)"
+            local = operation_results.get("perimeter_clearances_local", 0)
+            row.perimeter_summary += (f" ({reduced} reduced to fit"
+                                      + (f", {local} only on the obstructed side)" if local else ")"))
     checks = (manifest or {}).get("dimension_checks", ())
     bores = [abs(c["bore_before_mm"] - c["bore_after_mm"]) for c in checks if "bore_before_mm" in c]
     walls = [c["error_mm"] for c in checks if "error_mm" in c]
@@ -208,6 +211,14 @@ def _result_record(state, source, run_dir, status, reason="", stage="", output=N
     if (manifest or {}).get("sampled_max_mm") is not None:
         details.append(f"Max sampled deviation {manifest['sampled_max_mm']:.4f} mm")
     row.dimension_summary = " | ".join(details)
+    quality = (manifest or {}).get("quality")
+    row.quality_issue_count = (manifest or {}).get("quality_issue_count", 0)
+    if output is not None and row.quality_issue_count:
+        from .quality_overlay import mesh_signature
+        output["lcw_quality_geometry"] = mesh_signature(output.data)
+    row.quality_summary = (
+        f"Quality check: {describe_quality(quality)} | {row.quality_issue_count} place(s) to inspect"
+        if quality else "")
     row.planar_summary = (
         f"Planar cleanup: {operation_results['planar_edges_removed']} edges removed; "
         f"ngons {operation_results['ngons_before']} -> {operation_results['ngons_after']}"
@@ -434,7 +445,10 @@ class CADBatch:
                 job["phase"] = f"Validating attempt ({line.split()[-1].strip()})"
             elif line.startswith("VALIDATE"):
                 job["phase"] = "Checking geometry"
-        self._row(job["index"]).stage = job["phase"]
+        row = self._row(job["index"])
+        # Auto imports finished solids while the worker runs; their stage is final.
+        if row.status in {"PENDING", "RUNNING"}:
+            row.stage = job["phase"]
 
     def _progress(self):
         queued = len(self.objects) - self.next_index

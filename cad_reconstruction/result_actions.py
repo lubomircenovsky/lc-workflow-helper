@@ -7,7 +7,7 @@ from pathlib import Path
 
 import bpy
 
-from . import jobs, run_files, status_overlay, ui_text
+from . import jobs, quality_overlay, run_files, status_overlay, ui_text
 
 
 ACTIVE_CLEANUP = None
@@ -37,6 +37,7 @@ def _clear_history(state):
         if obj is not None and obj.type == "MESH" and obj.get("lcw_cad_run_id"):
             obj["lcw_cad_status"] = row.status
     status_overlay.clear()
+    quality_overlay.clear()
     state.results.clear()
     state.active_result = 0
     state.results_visible = 5
@@ -104,6 +105,8 @@ class LCW_OT_cad_archive_results(bpy.types.Operator):
                     text.write(f"  Technical: {row.technical_reason}\n")
                 if row.perimeter_summary:
                     text.write(f"  {row.perimeter_summary}\n")
+                if row.quality_summary:
+                    text.write(f"  {row.quality_summary}\n")
                 if row.planar_summary:
                     text.write(f"  {row.planar_summary}\n")
                 text.write(f"  Run folder: {row.run_dir or 'none'}\n\n")

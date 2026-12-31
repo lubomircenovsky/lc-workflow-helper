@@ -36,11 +36,11 @@ bpy.context.scene.collection.objects.link(obj)
 snapshot = capture(obj)
 
 
-def run(parallel, search='THOROUGH', objective='LIGHTWEIGHT'):
+def run(parallel, search='THOROUGH', objective='LIGHTWEIGHT', clearance=1.5):
     root = Path(tempfile.mkdtemp(prefix='cad_variants_')) / 'run'
     root.mkdir()
     (root / 'source.json').write_text(json.dumps(snapshot))
-    profile = dict(epsilon_m=.0015, hole_detail_factor=.5, hole_epsilon_mm=1.5, perimeter_clearance_mm=1.5,
+    profile = dict(epsilon_m=.0015, hole_detail_factor=.5, hole_epsilon_mm=1.5, perimeter_clearance_mm=clearance,
                    method='CAD_AUTO', delivery='CAD_AUTO_VARIANTS', source_name=obj.name,
                    source_hash=snapshot['source_hash'], code_hash=code_hash(), tool_version='0.4.1',
                    sample_count=20000, unit_scale=1.0, retry_component=None,
@@ -73,4 +73,8 @@ for objective, preferred in [('LIGHTWEIGHT', 'full'), ('EDITABLE', 'full_loops')
     concurrent = run(True, 'FAST', objective)
     assert concurrent[0] == preferred, concurrent[:2]
     assert all(concurrent[3])
+# Without a requested clearance a reduced full result makes full_loops ineligible.
+adaptive = [run(value, clearance=0.) for value in (False, True)]
+assert adaptive[0][:3] == adaptive[1][:3], [a[:2] for a in adaptive]
+assert adaptive[0][0] == 'full' and [row[0] for row in adaptive[0][1]] == ['keep_segments', 'full'], adaptive[0][:2]
 print('PASS blender_cad_auto_variants', parallel[0], len(parallel[1]))

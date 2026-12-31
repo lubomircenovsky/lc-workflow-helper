@@ -8,7 +8,8 @@ import bmesh
 import bpy
 from bpy.props import IntProperty
 
-from ..cad_mesh_tool.mesh_io import fingerprint
+from ..cad_mesh_tool.mesh_io import fingerprint, source_geometry
+from ..cad_mesh_tool.seams import partial_seams, rejoined_edges
 from . import problem_faces
 
 # Result stages whose cause can be shown on the source mesh.
@@ -20,7 +21,8 @@ GROUPS = {INTERSECTION_STAGE: "CAD_Problem_Intersections", TOPOLOGY_STAGE: "CAD_
 
 def can_select(item) -> bool:
     """Cheap check for panel drawing; files are verified by the operator."""
-    if item.status != "FAIL" or item.source is None or item.stage not in SELECTABLE_STAGES:
+    # A REVIEW result keeps such a stage only when its surface stayed open.
+    if item.status not in {"FAIL", "REVIEW"} or item.source is None or item.stage not in SELECTABLE_STAGES:
         return False
     return item.stage == TOPOLOGY_STAGE or not item.files_deleted
 
@@ -41,24 +43,38 @@ def _intersection_polygons(item, source) -> tuple[list[int], int]:
     return polygons, pairs
 
 
+def _rejoined_edges(item, source) -> set[tuple[int, int]]:
+    """Open source edges that Auto joined on its working copy; they did not block the result."""
+    if item.execution_mode != "AUTO":
+        return set()
+    vertices, faces, seams = source_geometry(source)
+    seams = seams or partial_seams(vertices, faces)
+    return rejoined_edges(faces, seams) if seams else set()
+
+
+def _blocking_edge(edge, item, rejoined) -> bool:
+    """Same edges as Select Non-Manifold, without the seams Auto rejoined."""
+    faces = len(edge.link_faces)
+    if faces == 1 and tuple(sorted(vert.index for vert in edge.verts)) in rejoined:
+        return False
+    return (faces < 2 or (faces == 2 and not edge.is_contiguous)
+            or (faces > 2 and not item.preserve_nonmanifold))
+
+
 def problem_vertices(item, source) -> list[int]:
     """Vertex indices of the problem area; the source must be in Object Mode."""
     mesh = source.data
     if item.stage == INTERSECTION_STAGE:
         polygons, _pairs = _intersection_polygons(item, source)
         return sorted({index for polygon in polygons for index in mesh.polygons[polygon].vertices})
-    # Same edges as Select Non-Manifold in _select_topology; shortcut: loose and
-    # bow-tie vertices are not marked, add them if a source ever fails on them alone.
+    # shortcut: loose and bow-tie vertices are not marked, add them if a source
+    # ever fails on them alone.
+    rejoined = _rejoined_edges(item, source)
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
-        marked = set()
-        for edge in bm.edges:
-            faces = len(edge.link_faces)
-            if (faces < 2 or (faces == 2 and not edge.is_contiguous)
-                    or (faces > 2 and not item.preserve_nonmanifold)):
-                marked.update(vert.index for vert in edge.verts)
-        return sorted(marked)
+        return sorted({vert.index for edge in bm.edges if _blocking_edge(edge, item, rejoined)
+                       for vert in edge.verts})
     finally:
         bm.free()
 
@@ -130,14 +146,24 @@ class LCW_OT_cad_select_problems(bpy.types.Operator):
         return {"FINISHED"}
 
     def _select_topology(self, context, item, source):
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        rejoined = _rejoined_edges(item, source)
         _enter_edit_mode(context, source)
         context.tool_settings.mesh_select_mode = (True, True, False)
         bpy.ops.mesh.select_all(action="DESELECT")
-        bpy.ops.mesh.select_non_manifold(
-            extend=False, use_wire=True, use_boundary=True,
-            use_multi_face=not item.preserve_nonmanifold, use_non_contiguous=True, use_verts=True,
-        )
         bm = bmesh.from_edit_mesh(source.data)
+        if rejoined:
+            for edge in bm.edges:
+                if _blocking_edge(edge, item, rejoined):
+                    edge.select_set(True)
+            bmesh.update_edit_mesh(source.data, loop_triangles=False, destructive=False)
+        else:
+            bpy.ops.mesh.select_non_manifold(
+                extend=False, use_wire=True, use_boundary=True,
+                use_multi_face=not item.preserve_nonmanifold, use_non_contiguous=True, use_verts=True,
+            )
+            bm = bmesh.from_edit_mesh(source.data)
         edges = sum(edge.select for edge in bm.edges)
         verts = sum(vert.select for vert in bm.verts)
         _frame_selection(context)
@@ -194,6 +220,7 @@ class LCW_OT_cad_mark_problems(bpy.types.Operator):
         if previous:
             bpy.ops.object.mode_set(mode="OBJECT")
         marked, skipped = {}, []
+        openings = {}  # Same for every open solid of one source; an exploded import has many.
         for item in rows:
             source = item.source
             label = item.source_label or source.name
@@ -201,7 +228,13 @@ class LCW_OT_cad_mark_problems(bpy.types.Operator):
                 skipped.append(label)
                 continue
             try:
-                vertices = problem_vertices(item, source)
+                key = (source, item.execution_mode, item.preserve_nonmanifold)
+                if item.stage == TOPOLOGY_STAGE and key in openings:
+                    vertices = openings[key]
+                else:
+                    vertices = problem_vertices(item, source)
+                    if item.stage == TOPOLOGY_STAGE:
+                        openings[key] = vertices
             except (OSError, ValueError, KeyError) as error:
                 skipped.append(f"{label} ({error})")
                 continue

@@ -6,7 +6,7 @@ import bpy
 
 from ..cad_mesh_tool.auto_policy import angular_step
 
-from . import jobs, problem_select, protection, status_overlay, ui_status, ui_text
+from . import jobs, problem_faces, problem_select, protection, quality_overlay, status_overlay, ui_status, ui_text
 from ..icons import draw_header_icon, status_icon
 
 
@@ -167,19 +167,6 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
         else:
             row.operator("lcw.cad_analyze", text="Analyze", icon="VIEWZOOM")
             row.operator("lcw.cad_reconstruct", text="Reconstruct", icon="MOD_REMESH")
-        finish = action_box.column(align=True)
-        finish.enabled = not busy
-        steps = finish.row(align=True)
-        for name in ("finish_clear_normals", "finish_dissolve", "finish_sharp"):
-            steps.prop(state, name)
-        angles = finish.row(align=True)
-        angles.label(text="")
-        for enabled, name in ((state.finish_dissolve, "finish_dissolve_angle"),
-                              (state.finish_sharp, "finish_sharp_angle")):
-            cell = angles.row(align=True)
-            cell.active = enabled
-            cell.prop(state, name, text="")
-        finish.operator("lcw.cad_finish_meshes", text="Finish Selected Meshes", icon="MESH_DATA")
         if running:
             action_box.operator("lcw.cad_cancel", icon="CANCEL")
         if state.progress:
@@ -203,6 +190,10 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
                 controls.prop(state, "auto_adaptive_detection")
                 controls.prop(state, "auto_revolved_profiles")
                 controls.prop(state, "auto_source_repair")
+                controls.prop(state, "auto_intersection_repair")
+                fused = controls.row()
+                fused.enabled = state.auto_intersection_repair
+                fused.prop(state, "auto_intersection_fused")
                 controls.prop(state, "run_root")
             controls.prop(state, "hide_previous_results")
             controls.prop(state, "concurrent_workers")
@@ -236,6 +227,22 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
                 if count > 3:
                     analysis.prop(state, "analysis_details_open", text="Show all notes" if not state.analysis_details_open
                                   else "Hide extra notes", toggle=True)
+
+        finish_box = _section(layout, state, "finish_section_open", "Post-Run Cleanup", "BRUSH_DATA")
+        if finish_box is not None:
+            finish = finish_box.column(align=True)
+            finish.enabled = not busy
+            steps = finish.row(align=True)
+            for name in ("finish_clear_normals", "finish_dissolve", "finish_sharp"):
+                steps.prop(state, name)
+            angles = finish.row(align=True)
+            angles.label(text="")
+            for enabled, name in ((state.finish_dissolve, "finish_dissolve_angle"),
+                                  (state.finish_sharp, "finish_sharp_angle")):
+                cell = angles.row(align=True)
+                cell.active = enabled
+                cell.prop(state, name, text="")
+            finish.operator("lcw.cad_finish_meshes", text="Finish Selected Meshes", icon="MESH_DATA")
 
         layout.separator(type="LINE")
         box = layout.box()
@@ -289,10 +296,13 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
                     button = compare.operator("lcw.cad_compare", text=label)
                     button.result_index = index
                     button.mode = mode
-            for detail in (item.perimeter_summary, item.dimension_summary, item.planar_summary):
+            for detail in (item.perimeter_summary, item.dimension_summary, item.quality_summary, item.planar_summary):
                 if detail:
                     for line in ui_text.lines(detail):
                         result_box.label(text=line)
+            if quality_overlay.can_show(item):
+                result_box.operator("lcw.cad_show_quality", icon="OVERLAY",
+                                    depress=quality_overlay.shown_run() == item.run_dir).result_index = index
             if item.status == "REVIEW" and item.reason:
                 for line in ui_text.lines(item.reason):
                     result_box.label(text=line)
@@ -312,6 +322,10 @@ class LCW_PT_cad_reconstruction(bpy.types.Panel):
             files.operator("lcw.cad_open_run", text="Run Files").result_index = index
             if item.status in {"FAIL", "REVIEW"}:
                 row.operator("lcw.cad_reconstruct", text="Retry").retry_index = index
+            if problem_faces.can_retry_open_repair(item):
+                retry = result_box.operator("lcw.cad_reconstruct", text="Retry with Open Repair")
+                retry.retry_index = index
+                retry.open_repair = True
             if problem_select.can_select(item):
                 problems = result_box.row(align=True)
                 problems.operator("lcw.cad_select_problems", text="Select Problem Areas",

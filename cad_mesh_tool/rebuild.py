@@ -5,6 +5,7 @@ from collections import Counter
 import numpy as np
 from mathutils import Vector
 from mathutils.geometry import delaunay_2d_cdt
+from .contours import summary as contour_summary
 from .errors import GeometricConflict
 from .geometry import (
     adjacency,
@@ -1136,12 +1137,17 @@ def reconstruct(
             hole = np.array([uv(i) for i in ring])
             obstacles = []
             actual_obstacles = []
+            # Openings that still need a loop of their own.
+            waiting = []
             for other_old, other_ring in hole_pairs:
                 if other_ring is ring:
                     continue
                 xy = np.array([uv(i) for i in other_ring])
                 other_entry = fullrings.get(frozenset(other_old))
                 actual_obstacles.append(xy)
+                if frozenset(other_old) not in processed and (
+                        other_entry or any(set(other_old) & set(cy['vertices']) for cy in incident_cylinders)):
+                    waiting.append(xy)
                 if (operations['perimeter_loops'] and other_entry
                         and other_entry[0]['category'] == 'circular_hole'
                         and frozenset(other_old) not in processed):
@@ -1166,18 +1172,25 @@ def reconstruct(
                     + cy['origin']
                 )
                 center = ((cp - origin) @ frame.T)[:2]
+            # Auto only: shorten the obstructed sides before the whole loop.
+            local_loop = operations['perimeter_loops'] and preferred_clearance_m and clearance_policy == 'shrink'
+            shape = None
             if not operations['perimeter_loops']:
                 sq, attempts = None, []
             elif radius is None:
-                from .sparse_perimeter import choose as choose_sparse
+                from .contours import classify
+                from .sparse_perimeter import choose as choose_sparse, choose_local
 
                 # Prefer the exact gap. Auto may reduce it locally, keeping
                 # straight walls untouched and the support aligned throughout.
                 # With no explicit distance, use a fraction of the narrow
                 # dimension in the cutout's own axes.
-                edges = np.roll(hole, -1, axis=0) - hole
-                axis = edges[np.linalg.norm(edges, axis=1).argmax()]
-                axis = axis / max(np.linalg.norm(axis), 1e-12)
+                shape = classify(hole)
+                axis = shape['axis']
+                if axis is None:
+                    edges = np.roll(hole, -1, axis=0) - hole
+                    axis = edges[np.linalg.norm(edges, axis=1).argmax()]
+                    axis = axis / max(np.linalg.norm(axis), 1e-12)
                 width = min(np.ptp(hole @ axis), np.ptp(hole @ [-axis[1], axis[0]]))
                 gap = preferred_clearance_m or float(width / 8)
                 gaps = [gap]
@@ -1185,7 +1198,7 @@ def reconstruct(
                     gaps.extend(gap * scale for scale in (.9, .8, .7, .6, .5, .375, .25, .125))
                 sq, attempts = None, []
                 for distance in gaps:
-                    sparse = choose_sparse(hole, outer, actual_obstacles, distance)
+                    sparse = choose_sparse(hole, outer, actual_obstacles, distance, shape)
                     if sparse is not None:
                         sq, trial = sparse
                     else:
@@ -1194,6 +1207,14 @@ def reconstruct(
                     attempts.extend(trial)
                     if sq is not None:
                         break
+                if local_loop and (sq is None or distance < gap):
+                    # Never sacrifice the closest side of a feasible uniform
+                    # support to gain more space on the opposite side.
+                    from .sparse_perimeter import minimum_gap
+                    local = choose_local(hole, outer, actual_obstacles, gap, waiting)
+                    if local and (sq is None or minimum_gap(local[0], hole) >= minimum_gap(sq, hole) - 1e-9):
+                        sq, trial = local
+                        attempts.extend(trial)
             else:
                 sq, attempts = choose_perimeter(hole, outer, obstacles, radius, center, preferred_clearance_m)
             if sq is None and radius is not None and operations['perimeter_loops']:
@@ -1204,13 +1225,10 @@ def reconstruct(
                     hole, outer, actual_obstacles, radius, center, preferred_clearance_m
                 )
                 attempts += actual_attempts
-            if (
-                sq is None
-                and radius is not None
-                and operations['perimeter_loops']
-                and preferred_clearance_m
-                and clearance_policy == 'shrink'
-            ):
+            if sq is None and radius is not None and local_loop:
+                from .sparse_perimeter import choose_local
+
+                local = choose_local(hole, outer, actual_obstacles, preferred_clearance_m, waiting, circular=True)
                 # Auto only: a requested clearance that does not fit is
                 # reduced step by step (largest first) before falling back to
                 # a direct join. Every candidate keeps all placement and
@@ -1224,6 +1242,10 @@ def reconstruct(
                     attempts += shrink_attempts
                     if sq is not None:
                         break
+                if local and (sq is None or local[1][-1]['clearance'] >= size - radius - 1e-9):
+                    sq, trial = local
+                    trial[-1]['size'] = radius + trial[-1]['clearance']
+                    attempts += trial
             if sq is None:
                 outside_vertices = sum(not inside(x, outer) for x in hole)
                 touches_outer = contacts(hole, outer)
@@ -1293,6 +1315,8 @@ def reconstruct(
                         if preferred_clearance_m and gap < preferred_clearance_m - 1e-12
                         else {}
                     ),
+                    **{key: attempts[-1][key] for key in ('local', 'edge_clearances_m') if key in attempts[-1]},
+                    **(dict(contour=contour_summary(shape)) if shape is not None else {}),
                     layout=layout['layout'] if layout else 'triangulated',
                     strips=[[ids_all[i] for i in f] for f in layout['strips']] if layout else [],
                 )

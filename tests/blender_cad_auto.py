@@ -16,6 +16,14 @@ from LC_workflow_addon.cad_mesh_tool.mesh_io import fingerprint
 from LC_workflow_addon.cad_mesh_tool.rebuild import tessellation
 
 
+def has_winner(path):
+    try:
+        return path.exists() and json.loads(path.read_text()).get('active_body', {}).get('winner')
+    except PermissionError:  # The worker is replacing the file right now; poll again.
+        return None
+
+
+
 def fixture():
     outer = np.array([[-.04,-.04],[.04,-.04],[.04,.04],[-.04,.04]])
     theta = np.arange(32)*math.tau/32
@@ -57,11 +65,13 @@ try:
         while batch.step():time.sleep(.02)
         assert len(state.results)==2
         rows=list(state.results)
-        good=next(r for r in rows if r.output)
-        bad=next(r for r in rows if not r.output)
-        assert good.status=='PASS' and bad.status=='FAIL',[(r.status,r.reason) for r in rows]
+        good=next(r for r in rows if r.status=='PASS')
+        fragment=next(r for r in rows if r!=good)
+        # An open fragment completes the object, unchanged and never as PASS or as a reduction.
+        assert good.output and fragment.output and fragment.status=='REVIEW',[(r.status,r.reason) for r in rows]
+        assert len(fragment.output.data.polygons)==1 and 'No triangle could be removed' in fragment.reason
         report=json.loads((Path(good.auto_run_dir)/'auto_manifest.json').read_text())
-        body=next(b for b in report['bodies'] if b['winner'])
+        body=next(b for b in report['bodies'] if not b.get('fragment_kept'))
         assert body['triangles']==min(t['triangles'] for t in body['trials'] if t['status']!='FAIL')
         assert 2<=len(body['trials'])<=4
         for trial in body['trials']:
@@ -110,7 +120,7 @@ auto_worker.main(Path(sys.argv[sys.argv.index('--')+1]))
         deadline = time.monotonic()+50
         while time.monotonic() < deadline:
             path = job['run_dir']/'auto_manifest.json'
-            if path.exists() and json.loads(path.read_text()).get('active_body',{}).get('winner'):break
+            if has_winner(path):break
             time.sleep(.02)
         else:raise AssertionError('Validated checkpoint was not published')
         job['started'] -= 601
@@ -125,7 +135,7 @@ auto_worker.main(Path(sys.argv[sys.argv.index('--')+1]))
         assert len(timed_rows)==4,[(r.status,r.reason) for r in timed_rows]
         assert any(r.status=='REVIEW' and r.output and 'Time limit' in r.reason for r in timed_rows)
         assert any(r.status=='PASS' and r.output for r in timed_rows)
-        assert sum(r.status=='FAIL' for r in timed_rows)==2
+        assert sum('Open fragment' in r.reason and r.status=='REVIEW' for r in timed_rows)==2
         for interruption in ('cancel', 'crash'):
             offset=len(state.results)
             pending=auto_jobs.AutoBatch(bpy.context,[obj],Path(temp))
@@ -136,7 +146,7 @@ auto_worker.main(Path(sys.argv[sys.argv.index('--')+1]))
             deadline=time.monotonic()+50
             while time.monotonic()<deadline:
                 checkpoint=child['run_dir']/'auto_manifest.json'
-                if checkpoint.exists() and json.loads(checkpoint.read_text()).get('active_body',{}).get('winner'):break
+                if has_winner(checkpoint):break
                 time.sleep(.02)
             else:raise AssertionError('No checkpoint before interruption')
             if interruption=='cancel':pending.cancel()
@@ -144,11 +154,11 @@ auto_worker.main(Path(sys.argv[sys.argv.index('--')+1]))
                 child['process'].kill();child['process'].wait()
                 while pending.step():time.sleep(.02)
             saved=list(state.results)[offset:]
-            assert any(r.output and r.status=='REVIEW' for r in saved), interruption
+            assert any(r.output and r.status=='REVIEW' and 'variant retained' in r.reason for r in saved), interruption
             assert child['process'].poll() is not None
         count=len(state.results)
-        retry_index=next(i for i,r in enumerate(state.results) if r.status=='REVIEW' and r.output)
-        retry=SimpleNamespace(retry_index=retry_index, preserve_nonmanifold=False)
+        retry_index=next(i for i,r in enumerate(state.results) if r.status=='REVIEW' and r.output and 'Time limit' in r.reason)
+        retry=SimpleNamespace(retry_index=retry_index, preserve_nonmanifold=False, open_repair=False)
         state.workflow_mode='POWER_USER'
         operators.LCW_OT_cad_reconstruct._start(retry,bpy.context)
         assert isinstance(retry._job,auto_jobs.AutoBatch)

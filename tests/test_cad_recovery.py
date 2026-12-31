@@ -58,6 +58,30 @@ class OperationTests(unittest.TestCase):
             if any(i in choices for i in range(3, 7)):
                 self.assertTrue(all(i in choices for i in range(3, 7)), choices)
 
+    def test_every_omitted_supplemental_bend_has_its_own_reason(self):
+        features = [dict(id=0, category='circular_hole', faces=[0], vertices=[0, 1])]
+        features += [dict(id=i, category='concave_arc', faces=[i], vertices=[10 * i, 10 * i + 1],
+                          measured_axis=True) for i in range(3, 7)]
+        features.append(dict(id=7, category='concave_arc', faces=[7], vertices=[1, 70], measured_axis=True))
+
+        def attempt(selected):
+            rebuilt = {f['id'] for f in selected if f['decision'] == 'REBUILD'}
+            for bad in (7, 3, 5):
+                if bad in rebuilt:
+                    raise GeometricConflict(f'conflict {bad}')
+            # Bend 6 validates, but saves nothing.
+            return rebuilt, None, None, {'after': {'t': 100 - len(rebuilt - {6})}}
+
+        result, skipped, _ = recover(features, DEFAULTS, attempt, lambda _result: None,
+                                     plan_profiles=lambda _features: {})
+        self.assertEqual(result[0], {0, 4})
+        reasons = {row['feature']: row['reason'] for row in skipped}
+        self.assertEqual(set(reasons), {3, 5, 6, 7})
+        self.assertIn('conflict 3', reasons[3])
+        self.assertIn('conflict 5', reasons[5])
+        self.assertIn('without a triangle reduction', reasons[6])
+        self.assertIn('established feature', reasons[7])
+
     def test_supplemental_fallback_retains_disabled_and_forced_protection(self):
         features=FEATURES+[dict(id=3,category='outer_cylinder',faces=[3],
                                vertices=[0,4],measured_axis=True),
@@ -157,6 +181,55 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(result, (0,))
         self.assertEqual([row['feature'] for row in skipped], [1, 2])
         self.assertEqual(count, 3)
+
+    def distance_recovery(self, bad=(), limit=64, count=10, failed=('sampled_distance',), **changes):
+        """Screens pass; the full check fails at x = 2 and x = 6 while a ``bad`` feature is active."""
+        features = [dict(id=i, category='concave_arc', faces=[i], vertices=[2 * i, 2 * i + 1])
+                    for i in range(count)]
+        vertices = [(i // 2 + 10., i % 2, 0.) for i in range(2 * count)]
+        calls = []
+
+        def attempt(selected, full=True):
+            ids = {f['id'] for f in selected if f['decision'] == 'REBUILD'}
+            if full:
+                calls.append(ids)
+            if full and ids & set(bad):
+                error = GeometricConflict('Checkpoint validation failed: far')
+                error.candidate_validation = dict(dict(
+                    checks={name: name not in failed
+                            for name in ('closed_oriented', 'euler_unchanged', 'sampled_distance')},
+                    distance_reference_center_m=[10., 0., 0.],
+                    distance={key: dict(within_limits=False, worst_budget_sample_centered_m=[x, 0., 0.])
+                              for key, x in (('source_to_result', 2.), ('result_to_source', 6.))}), **changes)
+                raise error
+            return ids
+
+        result, skipped, tries = recover(features, DEFAULTS, attempt, lambda _result: None, max_attempts=limit,
+                                         screen_attempt=lambda selected: attempt(selected, False), vertices=vertices)
+        self.assertLessEqual(tries, limit)
+        return result, {row['feature']: row['reason'] for row in skipped}, calls
+
+    def test_distance_failure_drops_the_nearest_features_of_each_direction(self):
+        result, reasons, calls = self.distance_recovery(bad=[2, 6])
+        self.assertEqual(result, {0, 4, 8, 9})
+        self.assertEqual(set(reasons), {1, 2, 3, 5, 6, 7})
+        self.assertTrue(all('proximity, not a proven cause' in r and r.startswith('Checkpoint validation failed')
+                            for r in reasons.values()))
+        self.assertEqual(len(calls), 3)  # The first full pass, the failed final one and the repeat.
+        # Equal distances (1 and 3 beside 2) resolve by id.
+        close = dict(source_to_result=dict(within_limits=False, worst_budget_sample_centered_m=[4.5, 0., 0.]),
+                     result_to_source=dict(within_limits=True, worst_budget_sample_centered_m=[9., 0., 0.]))
+        self.assertEqual(set(self.distance_recovery(bad=[4], distance=close)[1]), {3, 4, 5})
+
+    def test_distance_fallback_without_a_usable_location(self):
+        for options in (dict(distance_reference_center_m=None), dict(distance={}),
+                        dict(failed=('sampled_distance', 'euler_unchanged')), dict(failed=('euler_unchanged',))):
+            with self.subTest(options):
+                result, reasons, _ = self.distance_recovery(bad=[9], **options)
+                self.assertEqual((result, set(reasons)), (set(range(9)), {9}))
+                self.assertNotIn('proximity', reasons[9])
+        # Removing every accepted feature at once is never an improvement.
+        self.assertEqual(self.distance_recovery(bad=[2], count=3)[0], {0, 1})
 
     def test_batched_screening_reaches_every_feature_within_budget(self):
         features = [dict(id=i, category='concave_arc', faces=[i], vertices=[2 * i, 2 * i + 1])

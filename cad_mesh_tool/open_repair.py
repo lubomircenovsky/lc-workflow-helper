@@ -280,6 +280,10 @@ def repair_open_solid(snapshot, weld_m=2e-4):
 
 
 def describe(report):
+    if report.get('method') == 'self_union':
+        from .self_union import describe as describe_union
+
+        return describe_union(report)
     parts = []
     if report['collapsed_edges']:
         parts.append(f"{report['collapsed_edges']} short edge(s) collapsed "

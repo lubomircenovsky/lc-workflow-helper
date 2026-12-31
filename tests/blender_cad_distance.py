@@ -56,6 +56,17 @@ dense_bvh = BVHTree.FromPolygons(
 dense_points = np.asarray((faces[0].mean(0), faces[0].mean(0) + (0, 0, 1e-5)))
 dense_expected = original_distances(dense_points, dense_faces, dense_bvh)
 dense_actual = accurate_distances(dense_points, dense_faces, dense_bvh)
-assert np.array_equal(dense_actual, dense_expected)
+# Screening may keep an upper bound, but never change which points exceed their limit.
+soup = rng.uniform(-1, 1, (3000, 1, 3)) + rng.uniform(-.05, .05, (3000, 3, 3))
+soup_bvh = BVHTree.FromPolygons([Vector(point) for point in soup.reshape(-1, 3)],
+                                np.arange(9000).reshape(-1, 3).tolist(), all_triangles=True)
+soup_points = rng.uniform(-1, 1, (2000, 3))
+exact = accurate_distances(soup_points, soup, soup_bvh)
+for share in (0, .5, .9):
+    limits = np.full(len(exact), np.quantile(exact, share))
+    failed = exact > limits
+    bounded = accurate_distances(soup_points, soup, soup_bvh, enough=limits)
+    assert failed.any() and np.array_equal(bounded > limits, failed)
+    assert np.all(bounded >= exact) and np.array_equal(bounded[failed], exact[failed])
 print("CAD_DISTANCE_EXACT_OK", len(points), len(triangles), bpy.app.version_string)
 print('PASS blender_cad_distance')

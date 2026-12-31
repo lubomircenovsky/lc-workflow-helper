@@ -1,5 +1,7 @@
 """Bounded deterministic retries of independently selectable CAD features."""
 
+import numpy as np
+
 from .errors import GeometricConflict
 from .operations import decision
 
@@ -70,6 +72,10 @@ def _extend_validated(result, established, supplemental, operations, attempt, di
         mid = len(ordinary[0]) // 2
         batches = [[ordinary[0][:mid]], [ordinary[0][mid:]]]
     accepted = []
+    # Why each bend was left out; a later, smaller batch overwrites its entry.
+    attempted = {f['id'] for group in coordinated + ordinary for f in group}
+    reasons = {f['id']: 'shares vertices with an established feature'
+               for f in supplemental if f['id'] not in attempted}
     tries = 0
     while batches and tries < min(MAX_EXTENSION_TRIES, budget):
         batch = batches.pop(0)
@@ -84,7 +90,8 @@ def _extend_validated(result, established, supplemental, operations, attempt, di
         tries += 1
         try:
             proposed = attempt(selected)
-        except GeometricConflict:
+        except GeometricConflict as error:
+            reasons.update((f['id'], str(error)) for f in addition)
             if tries == 1 and ordinary and coordinated:
                 batches.extend((coordinated, ordinary))
             elif len(batch) > 1:
@@ -98,21 +105,54 @@ def _extend_validated(result, established, supplemental, operations, attempt, di
             continue
         if proposed[3]['after']['t'] >= result[3]['after']['t']:
             dispose(proposed)
+            reasons.update((f['id'], 'valid, but without a triangle reduction') for f in addition)
             continue
         dispose(result)
         result = proposed
         accepted.extend(addition)
-    return result, {f['id'] for f in accepted}, tries
+    for batch in batches:
+        reasons.update((f['id'], 'recovery attempt limit reached before a separate trial')
+                       for group in batch for f in group)
+    return result, {f['id'] for f in accepted}, tries, reasons
+
+
+NEAREST_OWNERS = 3
+
+
+def near_distance_failure(error, features, accepted, vertices):
+    """Accepted features nearest to the worst sample of each failed surface distance.
+
+    Only for a validation that failed nothing but the sampled distance. Being
+    near does not prove that a feature caused the deviation; it is only a better
+    guess than the last one in the list. Empty when the location is unknown.
+    """
+    validation = getattr(error, 'candidate_validation', None)
+    if vertices is None or not validation:
+        return set()
+    if [name for name, passed in validation['checks'].items() if not passed] != ['sampled_distance']:
+        return set()
+    center, result = validation.get('distance_reference_center_m'), set()
+    for direction in validation.get('distance', {}).values():
+        sample = direction.get('worst_budget_sample_centered_m')
+        if direction.get('within_limits', True) or center is None or sample is None:
+            continue
+        point = np.add(center, sample)
+        ranked = sorted(
+            (float(np.linalg.norm(np.array([vertices[i] for i in f['vertices']]) - point, axis=1).min()), f['id'])
+            for f in features if f['id'] in accepted and f['vertices'])
+        result.update(feature_id for _, feature_id in ranked[:NEAREST_OWNERS])
+    return result
 
 
 def recover(features, operations, attempt, dispose, max_attempts=64, screen_attempt=None,
-            preserve_curve_segmentation=False, plan_profiles=None):
+            preserve_curve_segmentation=False, plan_profiles=None, vertices=None):
     """Return a validated candidate and exact skip reasons, or propagate failure.
 
     The callback must validate and release failed temporary data. A full pass is
     attempted first; only known geometric conflicts permit a bounded search.
     Screening may use fewer deterministic surface samples, but final validation
-    always calls the full attempt callback again.
+    always calls the full attempt callback again. ``vertices`` are the source
+    coordinates that the feature vertex ids refer to.
     """
     if max_attempts < 2:
         raise ValueError('Recovery attempt limit must allow a final validation')
@@ -161,21 +201,22 @@ def recover(features, operations, attempt, dispose, max_attempts=64, screen_atte
         held = [dict(f, forced_skip_reason='Supplemental bend set failed') for f in supplemental]
         result,skipped,used=recover(established+held,operations,attempt,dispose,
             max_attempts=max_attempts-tries,screen_attempt=screen_attempt,
-            preserve_curve_segmentation=preserve_curve_segmentation)
+            preserve_curve_segmentation=preserve_curve_segmentation, vertices=vertices)
         skipped = [row for row in skipped if row['feature'] not in supplemental_ids]
-        recovered = set()
+        recovered, own_reasons = set(), {}
         if plan_profiles and tries + used < max_attempts:
             # Established features the retry skipped stay preserved (SKIP)
             # while the validated checkpoint is extended with whole groups.
             reasons = {row['feature']: row['reason'] for row in skipped}
             kept = [dict(f, forced_skip_reason=reasons[f['id']]) if f['id'] in reasons else f
                     for f in established]
-            result, recovered, extra = _extend_validated(
+            result, recovered, extra, own_reasons = _extend_validated(
                 result, kept, supplemental, operations, attempt, dispose, plan_profiles,
                 max_attempts - tries - used, preserve_curve_segmentation)
             tries += extra
         skipped.extend(dict(feature=f['id'],group='CAD_Skipped',
-            reason=f'Supplemental bend set failed: {first_error}; established features retried',
+            reason=(f"Supplemental bend not added: {own_reasons[f['id']]}" if f['id'] in own_reasons else
+                    f'Supplemental bend set failed: {first_error}; established features retried'),
             detected_not_reconstructed=True)
             for f in supplemental if f['id'] not in recovered)
         return result,skipped,tries+used
@@ -195,10 +236,10 @@ def recover(features, operations, attempt, dispose, max_attempts=64, screen_atte
         while stack:
             current=by_id[stack.pop()]
             family=current['category']=='circular_hole'
-            vertices=set(current['vertices'])
+            own=set(current['vertices'])
             neighbors={fid for fid in pending
                        if (by_id[fid]['category']=='circular_hole')==family
-                       and vertices.intersection(by_id[fid]['vertices'])}
+                       and own.intersection(by_id[fid]['vertices'])}
             pending-=neighbors;group|=neighbors;stack.extend(sorted(neighbors))
         if len(group)>1:groups.append(group)
     # Spend at most a quarter of the search on joint transactions.
@@ -263,6 +304,13 @@ def recover(features, operations, attempt, dispose, max_attempts=64, screen_atte
         except Exception as error:
             if not is_geometric_conflict(error) or not accepted or tries >= max_attempts:
                 raise
+            near = near_distance_failure(error, features, accepted, vertices)
+            # Dropping everything at once would give up what a smaller step can keep.
+            if near and near != accepted:
+                accepted = accepted - near
+                reasons.update((feature_id, f'{error}; left out as one of the features nearest to the largest '
+                                'deviation (proximity, not a proven cause)') for feature_id in near)
+                continue
             removed = next(feature_id for feature_id in reversed(active) if feature_id in accepted)
             accepted.remove(removed)
             reasons[removed] = str(error)

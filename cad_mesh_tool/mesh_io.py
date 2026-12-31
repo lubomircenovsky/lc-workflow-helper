@@ -49,7 +49,8 @@ def _topology_problem(obj, counts, preserve_nonmanifold):
     return f'{obj.name}: CAD source must be a closed manifold mesh ({detail}). Merge split vertices if needed, then repair and inspect the remaining topology.'
 
 
-def fingerprint(obj):
+def fingerprint_data(obj):
+    """Everything of the source that a reconstruction reads. Key order is part of the hash."""
     role = obj.data.attributes.get('cad_role')
     data = dict(
         v=[list(v.co) for v in obj.data.vertices],
@@ -75,15 +76,30 @@ def fingerprint(obj):
     if protected:
         # Only present when authored, so unprotected sources keep their hashes.
         data['cad_protected'] = protected
-    return hashlib.sha256(json.dumps(data, separators=(',', ':')).encode()).hexdigest()
+    return data
 
 
-def capture(obj, preserve_nonmanifold=False, check_topology=True):
+def fingerprint(obj):
+    return hashlib.sha256(json.dumps(fingerprint_data(obj), separators=(',', ':')).encode()).hexdigest()
+
+
+def capture(obj, preserve_nonmanifold=False, check_topology=True, join_open_seams=False):
+    """Read-only snapshot of a source mesh.
+
+    ``join_open_seams`` (Auto) also joins exact seams of a mesh that stays open
+    elsewhere. It cannot be combined with the closed-topology check.
+    """
+    if join_open_seams and check_topology:
+        raise ValueError('Partial seam joining cannot replace the source topology check')
     if obj.type != 'MESH' or obj.modifiers:
         raise ValueError('Requires a mesh without unevaluated modifiers')
     if bpy.context.mode != 'OBJECT':
         raise ValueError('Object mode required')
     local, faces, seams = source_geometry(obj)
+    if join_open_seams and seams is None:
+        from .seams import partial_seams
+
+        seams = partial_seams(local, faces)
     if check_topology and not seams:
         from .geometry import topology
 

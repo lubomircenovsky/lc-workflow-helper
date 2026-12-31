@@ -77,13 +77,37 @@ def load_intersections(run_dir: str | Path) -> tuple[str, list[int], int]:
 
 def auto_stage(body: dict) -> str | None:
     """Stage name for an Auto solid blocked by its source, as the manual workflow names it."""
-    if body.get("winner"):
+    if body.get("winner") and body.get("surface_kind") != "OPEN" and not body.get("source_defects_kept"):
         return None
     if (body.get("source_intersections") or {}).get("intersections"):
         return INTERSECTION_STAGE
     if any((body.get("topology") or {}).get(key) for key in ("boundary", "winding", "duplicates")):
         return TOPOLOGY_STAGE
     return None
+
+
+def can_retry_open_repair(item) -> bool:
+    """Cheap check for panel drawing; check_open_repair() verifies the run on click."""
+    # An open surface that was only thinned (REVIEW, with an output) can still be closed instead.
+    return bool(item.open_repair_retry and item.execution_mode == "AUTO"
+                and (item.status == "REVIEW" or item.status == "FAIL" and item.output is None)
+                and item.source is not None and item.component_index >= 0
+                and item.auto_run_dir and not item.files_deleted)
+
+
+def check_open_repair(item, source_hash: str, code_hash: str, unit_scale: float) -> None:
+    """Raise unless the stored dry run still describes this solid, tool version and scene."""
+    if not can_retry_open_repair(item):
+        raise ValueError("Open repair is not available for this result")
+    run_dir = Path(item.auto_run_dir)
+    profile = json.loads((run_dir / "profile.json").read_text(encoding="utf-8"))
+    manifest = json.loads((run_dir / AUTO_MANIFEST).read_text(encoding="utf-8"))
+    if (any(stored.get("source_hash") != source_hash or stored.get("code_hash") != code_hash
+            for stored in (profile, manifest)) or profile.get("unit_scale") != unit_scale):
+        raise ValueError("Source, scene units or tool version changed since this result; start a new reconstruction")
+    body = next((b for b in manifest.get("bodies", []) if b.get("component_index") == item.component_index), None)
+    if body is None or body.get("winner") and body.get("surface_kind") != "OPEN" or body.get("open_repair_retry") is not True:
+        raise ValueError("This run has no intersection-free open repair for the solid")
 
 
 def load_auto_intersections(run_dir: str | Path, component_index: int) -> tuple[str, list[int], int]:

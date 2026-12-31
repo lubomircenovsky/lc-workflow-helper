@@ -53,7 +53,7 @@ class AutoPolicyTests(unittest.TestCase):
         self.assertIs(winner([small,tied,accepted]), accepted)
 
 
-    def test_editable_objective_prefers_coverage_then_loops(self):
+    def test_editable_objective_prefers_loops_then_coverage(self):
         full = dict(variant='full', status='PASS', triangles=100, reduced=5, accepted=6, order=1,
                     untreated=[], loops=0)
         loops = dict(full, variant='full_loops', triangles=140, loops=8, order=2)
@@ -61,8 +61,12 @@ class AutoPolicyTests(unittest.TestCase):
         self.assertIs(winner([partial, full, loops]), partial)
         self.assertIs(winner([partial, full, loops], 'LIGHTWEIGHT'), partial)
         self.assertIs(winner([partial, full, loops], 'EDITABLE'), loops)
-        fewer_loops_better_coverage = dict(loops, untreated=[3])
-        self.assertIs(winner([full, fewer_loops_better_coverage], 'EDITABLE'), full)
+        # One region less must not cost every support loop.
+        less_coverage = dict(loops, untreated=[3])
+        self.assertIs(winner([full, less_coverage], 'EDITABLE'), less_coverage)
+        self.assertIs(winner([full, less_coverage]), full)
+        fewer_loops = dict(loops, loops=5)
+        self.assertIs(winner([less_coverage, fewer_loops], 'EDITABLE'), fewer_loops)
         self.assertIsNone(winner([dict(full, status='FAIL')], 'EDITABLE'))
         self.assertEqual(objective_name(None), 'LIGHTWEIGHT')
         with self.assertRaises(ValueError):objective_name('FAST')

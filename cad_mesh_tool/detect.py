@@ -561,6 +561,31 @@ def discover(vertices, faces, epsilon=0.0004, hole_detail_factor=1.0, hole_epsil
     return plan
 
 
+def mark_dense_rims(vertices, faces, features):
+    """Flag curves whose arc rim continues into a curved row that is no feature.
+
+    Cones and tori keep their density. A coarser strip next to them would sink
+    under the row and leave a step. One plane, square or slanted, is re-polygonised
+    with the strip and does not count.
+    """
+    vertices = np.asarray(vertices, dtype=float)
+    normals = face_normals(vertices, faces)
+    edges, _ = adjacency(faces)
+    owned = {fi for f in features for fi in f['faces']}
+    for f in features:
+        axis = np.asarray(f['frame'][2])
+        middle = np.mean(vertices[f['vertices']] @ axis)
+        sides = {False: [], True: []}
+        for edge in f['boundary']:
+            a, b = vertices[list(edge)]
+            if abs((b - a) @ axis) < .5 * np.linalg.norm(b - a):
+                sides[bool((a + b) @ axis > 2 * middle)] += [
+                    normals[fi] for fi in edges[tuple(sorted(edge))]
+                    if fi not in owned and abs(normals[fi] @ axis) < .999]
+        f['dense_rim'] = any(len(n) > 1 and float(np.min(np.array(n) @ n[0])) < math.cos(math.radians(1))
+                             for n in sides.values())
+
+
 def discover_relative(vertices, faces, epsilon=0.0004, hole_detail_factor=1., hole_epsilon=None):
     """Run Auto's proposal step in a unit-diagonal frame, then restore SI values.
 

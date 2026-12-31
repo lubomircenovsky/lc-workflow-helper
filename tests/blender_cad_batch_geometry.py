@@ -47,17 +47,23 @@ try:
         finish(batch)
         assert len(batch.items) == 2
         assert sorted(row.component_index for row in state.results) == list(range(42))
-        assert all(r.status == 'FAIL' and not r.output for r in state.results)
-        assert obj.visible_get() and fingerprint(obj) == before
+        assert all(r.status == 'REVIEW' and len(r.output.data.polygons) == 1 for r in state.results)
+        assert fingerprint(obj) == before
 
-        changing = fragments(2)
-        batch = AutoBatch(bpy.context, [changing], root)
-        batch.step()
-        scene.unit_settings.scale_length = .001
-        finish(batch)
-        assert 'units changed' in state.results[-1].reason.lower()
-        scene.unit_settings.scale_length = 1.
-        assert changing.visible_get()
+        # 2 fragments share the running worker; 42 also leave a second batch queued.
+        for count, items in ((2, 1), (42, 2)):
+            changing = fragments(count)
+            first = len(state.results)
+            batch = AutoBatch(bpy.context, [changing], root)
+            batch.step()
+            scene.unit_settings.scale_length = .001
+            finish(batch)
+            rows = list(state.results)[first:]
+            assert len(batch.items) == items and len(rows) >= count - 32 * (items - 1), (len(batch.items), len(rows))
+            assert all(r.status == 'FAIL' and not r.output for r in rows)
+            assert all('units changed' in r.reason.lower() for r in rows), {r.reason for r in rows}
+            scene.unit_settings.scale_length = 1.
+            assert changing.visible_get()
 
         cube = bpy.data.objects['Cube']
         batch = AutoBatch(bpy.context, [cube], root)

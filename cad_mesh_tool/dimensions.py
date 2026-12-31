@@ -2,7 +2,8 @@
 import math
 import numpy as np
 
-from .errors import GeometricConflict
+from .errors import GeometricConflict, StageRejected
+from .quality import ray_caster, thinning
 
 MAX_BORE_LOSS = .01
 MAX_WALL_ERROR = .05
@@ -91,6 +92,40 @@ def synchronize(features):
             x, y = np.array(b['frame'][:2]) @ radial(a)
             phases[b['id']] = math.remainder(math.atan2(y, x) - b['start'], math.tau / count)
     return phases
+
+
+def keep_wall_thickness(name, profile, source, previous, proposed, origin, reach, caster=ray_caster):
+    """Reject an optional stage that thins a local wall past MAX_WALL_ERROR and past ``previous``.
+
+    ``previous`` and ``proposed`` are (vertices, triangles) of two results. Both
+    are sampled from the same source points with the same rays; a point that is
+    not a clear wall in both of them is not compared.
+    """
+    if not profile.get('protect_walls', True):
+        return
+    v, t = np.asarray(source['vertices'], dtype=float), np.asarray(source['triangles'], dtype=int)
+    cast_source = caster(v, t, origin)
+
+    def losses(mesh):
+        return {tuple(point): (lost, before, far)
+                for lost, before, point, far in thinning(v, t, cast_source, caster(*mesh, origin), reach)}
+
+    thin = {p: row for p, row in losses(proposed).items() if row[0] > MAX_WALL_ERROR * row[1]}
+    if not thin:
+        return
+    earlier = losses(previous)
+    # Result coordinates and ray hits are single precision.
+    tolerance = 1e-6 * max(1., float(np.linalg.norm(np.ptp(v, axis=0))))
+    worse = [(lost / before, lost, earlier[p][0], before, p) for p, (lost, before, _) in thin.items()
+             if p in earlier and lost > earlier[p][0] + tolerance]
+    if worse:
+        worse.sort(reverse=True)
+        share, lost, old, before, _ = worse[0]
+        error = StageRejected(
+            f'{name} would thin a {1000 * before:.3f} mm wall by {1000 * lost:.3f} mm ({100 * share:.1f}%, '
+            f'limit {100 * MAX_WALL_ERROR:g}%; {1000 * old:.3f} mm before this step)')
+        error.points = [end for row in worse for end in (row[4], thin[row[4]][2])]
+        raise error
 
 
 def _bore_radius(points):

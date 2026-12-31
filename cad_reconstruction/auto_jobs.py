@@ -5,6 +5,7 @@ all jobs from one object reuse the same verified partition table.
 """
 import collections
 import hashlib
+import io
 import json
 import shutil
 import math
@@ -19,10 +20,19 @@ import bpy
 from ..cad_mesh_tool import __version__
 from ..cad_mesh_tool.api import code_hash
 from ..cad_mesh_tool.auto_policy import completed_bodies, objective_name
-from ..cad_mesh_tool.mesh_io import capture, fingerprint
+from ..cad_mesh_tool.mesh_io import capture, fingerprint, fingerprint_data
 from ..cad_mesh_tool.processes import spawn_options
 from ..cad_mesh_tool.solids import solid_partitions
-from . import jobs, problem_faces
+from . import jobs, problem_faces, reuse
+
+
+class _Finished:
+    """Process stand-in for a run that was completed without a worker."""
+    pid = None
+
+    @staticmethod
+    def poll():
+        return 0
 
 
 def settings(state):
@@ -39,6 +49,8 @@ def settings(state):
     values['adaptive_detection'] = getattr(state, 'auto_adaptive_detection', True)
     values['revolved_profiles'] = getattr(state, 'auto_revolved_profiles', False)
     values['source_repair'] = getattr(state, 'auto_source_repair', False)
+    values['intersection_repair'] = getattr(state, 'auto_intersection_repair', True)
+    values['intersection_fused'] = getattr(state, 'auto_intersection_fused', False)
     return values
 
 
@@ -59,6 +71,11 @@ class AutoBatch(jobs.CADBatch):
     an object share one immutable source.json (hard link where possible) and
     the worker processes only its ``retry_component``; partitions are computed
     from the same captured snapshot the worker reads, so indices agree.
+
+    Identical single-solid parts that differ only in location wait for the
+    first of them (the leader) and receive a copy of its finished result.
+    ``leaders`` maps an identity to the leader's run record (with ``item``
+    while it runs), or to None when it failed and must not be reused.
     """
 
     def __init__(self, context, objects, root, retry_component=None):
@@ -71,6 +88,8 @@ class AutoBatch(jobs.CADBatch):
         self.retry_component = retry_component
         self.view_layer = context.view_layer
         self.incomplete = set()
+        self.leaders = {}
+        self.waiting = {}
         self.max_workers = min(max(int(state.concurrent_workers), 1), 16)
         self.timeout_seconds = jobs.worker_timeout_seconds(state)
         self.completed = 0
@@ -119,7 +138,29 @@ class AutoBatch(jobs.CADBatch):
     @property
     def next_index(self):
         # Base-class compatibility: number of items already started.
-        return len(self.items)-len(self.queue)
+        return len(self.items)-len(self.queue)-sum(map(len, self.waiting.values()))
+
+    def _identical(self, source):
+        """Return (identity, leader) of a source; leader as described in the class."""
+        if self.retry_component is not None:
+            return None, None
+        key = reuse.identity(fingerprint_data(source))
+        leader = self.leaders.get(key)
+        if leader is not None and leader['source_name'] == source.name:
+            return None, None  # The same object listed twice is a requested rerun.
+        # A failed leader disables reuse for this part; its copies run normally.
+        return (None if key in self.leaders and leader is None else key), leader
+
+    def _settle(self, index, job):
+        """Publish a finished leader and requeue the identical parts waiting for it."""
+        key = self.items[index].get('identity')
+        if key is None:
+            return
+        row = self._row(index)
+        done = (row.status in jobs.COLORS and row.output is not None
+                and not job.get('timed_out') and not job.get('interrupted_reason'))
+        self.leaders[key] = {k: v for k, v in job['leader'].items() if k != 'item'} if done else None
+        self.queue.extendleft(reversed(self.waiting.pop(index, [])))
 
     def _row(self, item_id):
         return self.scene.lcw_cad_reconstruction.results[self.items[item_id]['row']]
@@ -132,8 +173,10 @@ class AutoBatch(jobs.CADBatch):
             return
         shared = self.root/uuid.uuid4().hex
         shared.mkdir()
-        from ..cad_mesh_tool.solids import component_batches
+        from ..cad_mesh_tool.solids import component_batches, mark_open
 
+        if not self.controls.get('source_repair'):
+            mark_open(partitions, snapshot['faces'])
         batches = component_batches(partitions)
         payload = json.dumps(dict(snapshot, auto_partitions=partitions)).encode('utf8')
         digest = hashlib.sha256(payload).hexdigest()
@@ -168,13 +211,21 @@ class AutoBatch(jobs.CADBatch):
         row.auto_run_dir = row.run_dir = str(directory)
         row.status = 'RUNNING'
         log = None
+        identity = leader = None
         try:
             if bpy.context.scene != self.scene or self.scene.unit_settings.scale_length != self.unit_scale:
                 raise ValueError('Scene or units changed during Auto run. Restart reconstruction.')
             if item['snapshot'] is None:
                 issues = jobs.preflight_object(source, check_topology=False)
                 if issues:raise ValueError('; '.join(issues))
-                snapshot = capture(source, check_topology=False)
+                identity, leader = self._identical(source)
+                if leader is not None and 'item' in leader:
+                    self.waiting.setdefault(leader['item'], []).append(item_id)
+                    row.auto_run_dir = row.run_dir = ''
+                    row.status = 'PENDING'
+                    row.stage = f"Waiting for identical {leader['source_name']}"
+                    return
+                snapshot = capture(source, check_topology=False, join_open_seams=True)
                 source_hash = snapshot['source_hash']
                 if self.retry_component is None:
                     self._expand(item_id, snapshot, source_hash)
@@ -199,6 +250,8 @@ class AutoBatch(jobs.CADBatch):
                            variant_slot_dir=str(self.slot_dir),
                            worker_timeout_minutes=self.timeout_seconds / 60)
             (directory/'profile.json').write_text(json.dumps(profile, indent=2), encoding='utf8')
+            if leader is not None and self._reuse(item_id, leader, source, source_hash, directory):
+                return
             log = (directory/'worker.log').open('w', encoding='utf8')
             worker = Path(__file__).resolve().parents[1]/'cad_mesh_tool/auto_worker.py'
             process = subprocess.Popen([bpy.app.binary_path, '--background', '--factory-startup',
@@ -207,11 +260,35 @@ class AutoBatch(jobs.CADBatch):
                 **spawn_options(group=True))
             self.running[item_id] = dict(index=item_id, process=process, log=log, run_dir=directory,
                 log_position=0, phase='Analyzing solids', source_hash=source_hash,
-                started=time.perf_counter(), imported=item['imported'])
+                started=time.perf_counter(), imported=item['imported'],
+                leader=dict(run_dir=directory, source_name=source.name, source_hash=source_hash,
+                            location=tuple(source.matrix_world.translation)))
+            # A multi-solid source was split above and never leads. A leader
+            # whose files no longer verify is replaced by this fresh run.
+            if identity is not None and item['snapshot'] is None:
+                item['identity'] = identity
+                self.leaders[identity] = dict(self.running[item_id]['leader'], item=item_id)
         except Exception as error:
             if log:log.close()
             row.status = 'FAIL';row.reason = str(error);row.stage = 'Auto preparation'
             self.completed += 1
+
+    def _reuse(self, item_id, leader, source, source_hash, directory):
+        """Finish the item from an identical part; False means run a normal worker."""
+        try:
+            reuse.publish(leader, directory, source.name, source_hash, code_hash(),
+                          source.matrix_world.translation, self.unit_scale)
+        except (OSError, ValueError, KeyError):
+            for path in directory.glob('solid_*'):
+                shutil.rmtree(path)
+            (directory/'auto_manifest.json').unlink(missing_ok=True)
+            return False
+        # The ordinary finish path verifies the source and the artifact again.
+        self.running[item_id] = dict(index=item_id, process=_Finished, log=io.StringIO(), run_dir=directory,
+            log_position=0, phase='Reusing identical part', source_hash=source_hash,
+            started=time.perf_counter(), imported=self.items[item_id]['imported'])
+        self._finish_worker(item_id)
+        return True
 
     def _import_completed(self, index):
         job = self.running[index]
@@ -232,9 +309,12 @@ class AutoBatch(jobs.CADBatch):
             row_index = self.items[index]['row'] if not job['imported'] else len(state.results)
             if row_index == len(state.results):state.results.add()
             row = state.results[row_index]
-            output = None;manifest = {};status = item['status'];reason = item['reason']
+            output = None;manifest = {};status = item['status'];reason = item['reason'];open_repair = item.get('open_repair_retry') is True
             directory = job['run_dir']
             try:
+                # Also for solids without a result: their diagnosis used the old scale.
+                if self.scene.unit_settings.scale_length != self.unit_scale:
+                    raise ValueError('Scene or units changed during Auto run. Restart reconstruction.')
                 if current_hash is None:
                     current_hash = fingerprint(source)
                 if current_hash != job['source_hash']:
@@ -251,16 +331,19 @@ class AutoBatch(jobs.CADBatch):
                     output = jobs._import_result(state, source, directory, status, self.routing)
                     manifest = dict(manifest, partial=status == 'REVIEW', summary=reason)
             except Exception as error:
+                open_repair = False
                 status = 'FAIL';reason = f'Auto import/integrity failure: {error}'
-            stage = (status == 'FAIL' and problem_faces.auto_stage(item)) or 'Auto complete'
+            stage = (status != 'PASS' and problem_faces.auto_stage(item)) or 'Auto complete'
             jobs._result_record(state, source, directory, status, reason, stage, output,
                                 manifest, item.get('guarded', False), row_index, 0., item.get('seconds', 0.))
             row.execution_mode = 'AUTO';row.auto_run_dir = str(job['run_dir'])
+            row.open_repair_retry = open_repair
             row.component_index = component;row.source_label = f'{source.name} / Solid {component+1}'
             row.strategy_summary = f"{item.get('selected_variant', 'Blocked source')}: {reason}"
             if item.get('winner'):
                 change = 100 * (item['before'] - item['triangles']) / max(1, item['before'])
-                row.metrics_summary = f"{item['before']} -> {item['triangles']} triangles ({change:.1f}% reduction) | {item['accepted']}/{item['detected']} reconstructed | {item['reduced']} reduced | {len(item['untreated'])} retained"
+                gain = f'{change:.1f}% reduction' if item['triangles'] < item['before'] else 'no triangle reduction'
+                row.metrics_summary = f"{item['before']} -> {item['triangles']} triangles ({gain}) | {item['accepted']}/{item['detected']} reconstructed | {item['reduced']} reduced | {len(item['untreated'])} retained"
             job['imported'].add(component)
 
     def _read_worker_progress(self, job):
@@ -326,6 +409,7 @@ class AutoBatch(jobs.CADBatch):
             job['log'].close()
         self.running.clear()
         self.queue.clear()
+        self.waiting.clear()
         state = self.scene.lcw_cad_reconstruction
         rows = state.results
         for row_index in sorted({item['row'] for item in self.items}, reverse=True):
@@ -339,7 +423,7 @@ class AutoBatch(jobs.CADBatch):
         phases = ', '.join(f"{self._row(i).source_label}: {job['phase']}"
                            for i, job in sorted(self.running.items()))
         self.scene.lcw_cad_reconstruction.progress = (
-            f'Queued {len(self.queue)} | Running {len(self.running)} | Done {self.completed}'
+            f'Queued {len(self.queue) + sum(map(len, self.waiting.values()))} | Running {len(self.running)} | Done {self.completed}'
             + (f' | {phases}' if phases else ''))
 
     def step(self):
@@ -353,6 +437,8 @@ class AutoBatch(jobs.CADBatch):
                 # even if its report is still locked and finishing is retried.
                 pid = getattr(job['process'], 'pid', None)
                 self._finish_worker(index)
+                if index not in self.running:
+                    self._settle(index, job)
                 if pid is not None:
                     self._release_slots_of(pid)
                 self._publish_capacity()

@@ -85,7 +85,14 @@ def planar_regions(v, faces, normals, adj, excluded=(), stable_seeds=False):
         def area2(index):
             p = v[faces[index]]
             return float(np.linalg.norm(np.cross(p[1:-1]-p[0], p[2:]-p[0]).sum(0)))
-        seeds = sorted(seeds, key=lambda index: (-area2(index), index))
+        triangles = [index for index, face in enumerate(faces) if len(face) == 3]
+        areas = np.array([0. if len(face) == 3 else area2(index) for index, face in enumerate(faces)])
+        if triangles:
+            p = v[np.array([faces[index] for index in triangles])]
+            cross = np.cross(p[:, 1]-p[:, 0], p[:, 2]-p[:, 0])
+            # vecdot matches the dot product inside np.linalg.norm bit for bit, so ties order equally.
+            areas[triangles] = np.sqrt(np.vecdot(cross, cross))
+        seeds = np.argsort(-areas, kind='stable').tolist()
     for seed in seeds:
         if seed in used:
             continue
@@ -294,3 +301,23 @@ def topology(faces):
                 nonmanifold=sum(len(x)>2 for x in ef.values()),
                 winding=sum(len(x)==2 and x[0]==x[1] for x in ef.values()),
                 duplicates=len(faces)-len({tuple(sorted(f)) for f in faces}),edges=len(ef))
+
+
+def vertex_fans(faces):
+    """Number of edge-connected face fans at every used vertex; above 1 it is pinched."""
+    corners = defaultdict(list)
+    for f in faces:
+        for before, vertex, after in zip(f[-1:] + f[:-1], f, f[1:] + f[:1]):
+            corners[vertex].append((before, after))
+    result = {}
+    for vertex, pairs in corners.items():
+        parent = {}
+        def root(i):
+            while parent.setdefault(i, i) != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        for a, b in pairs:
+            parent[root(a)] = root(b)
+        result[vertex] = sum(i == p for i, p in parent.items())
+    return result

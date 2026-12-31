@@ -24,6 +24,8 @@ class LCW_PG_CADResult(bpy.types.PropertyGroup):
     planar_summary: StringProperty()
     metrics_summary: StringProperty()
     dimension_summary: StringProperty()
+    quality_summary: StringProperty()
+    quality_issue_count: IntProperty(default=0)
     comparison_id: StringProperty()
     comparison_size: IntProperty(default=0)
     reason: StringProperty()
@@ -32,6 +34,7 @@ class LCW_PG_CADResult(bpy.types.PropertyGroup):
     run_dir: StringProperty(subtype="DIR_PATH")
     details_open: BoolProperty(default=False)
     files_deleted: BoolProperty(default=False)
+    open_repair_retry: BoolProperty(default=False)
     normal_limit_deg: FloatProperty()
     elapsed_seconds: FloatProperty()
 
@@ -55,10 +58,11 @@ class LCW_PG_CADAnalysisLine(bpy.types.PropertyGroup):
 class LCW_PG_CADState(bpy.types.PropertyGroup):
     workflow_mode: EnumProperty(name="Workflow", items=(("AUTO", "Auto", "Analyze and choose validated variants automatically"), ("POWER_USER", "Power user", "Choose reconstruction operations manually")), default="AUTO")
     workflow_schema: IntProperty(default=0, options={"HIDDEN"})
-    auto_objective: EnumProperty(name="Objective", items=(("LIGHTWEIGHT", "Lightweight", "Choose the validated variant with the fewest triangles; support loops may be omitted"), ("EDITABLE", "Editable", "Prefer reconstructing more regions and keeping support loops around holes; triangle count decides only ties")), default="LIGHTWEIGHT")
+    auto_objective: EnumProperty(name="Objective", items=(("LIGHTWEIGHT", "Lightweight", "Choose the validated variant with the fewest triangles; support loops may be omitted"), ("EDITABLE", "Editable", "Prefer support loops around holes, then reconstructing more regions; triangle count decides only ties")), default="LIGHTWEIGHT")
     auto_search: EnumProperty(
         name="Search",
-        items=(("THOROUGH", "Thorough", "Compare all regular variants and eligible fallbacks"),
+        items=(("THOROUGH", "Thorough", "Compare all eligible variants and fallbacks. Lightweight with 0 clearance tries support loops "
+                "only if the result without them fails or is not lighter than the source"),
                ("FAST", "Fast", "Keep a validated baseline and stop after a complete, reduced preferred result. May miss a better variant")),
         default="THOROUGH",
     )
@@ -74,6 +78,17 @@ class LCW_PG_CADState(bpy.types.PropertyGroup):
         name="Repair Open Solids", default=False,
         description="Before reconstruction, collapse source edges up to 0.2 mm at open or non-manifold seams "
                     "and cap holes that lie in one plane. Repaired solids are always reported as Review",
+    )
+    auto_intersection_repair: BoolProperty(
+        name="Repair Self-Intersections", default=True,
+        description="If a closed solid crosses itself, try an exact self-union on a working copy. "
+                    "It may remove only surface buried inside the solid; outer shape and topology must stay. "
+                    "Repaired solids are always reported as Review",
+    )
+    auto_intersection_fused: BoolProperty(
+        name="Allow Fused Overlaps", default=False,
+        description="Also accept a self-union that joins overlapping walls and so adds holes or handles. "
+                    "All other limits stay. The result reports the number of fused overlaps",
     )
     finish_clear_normals: BoolProperty(
         name="Clear Normals", default=True,
@@ -114,6 +129,7 @@ class LCW_PG_CADState(bpy.types.PropertyGroup):
     auto_epsilon_mm: FloatProperty(name="Deviation Limit (mm)", default=0.4, min=0.000001)
     auto_hole_epsilon_mm: FloatProperty(name="Hole Deviation (mm)", description="Independent hole tolerance; 0 uses the general limit", default=0.0, min=0.0, precision=3)
     auto_run_settings_open: BoolProperty(name="Run Settings", default=False)
+    finish_section_open: BoolProperty(name="Post-Run Cleanup", default=True)
     hide_previous_results: BoolProperty(
         name="Hide Overlapping Inputs and Results",
         description="After all solids validate, hide the source and matching earlier outputs in this view layer. Render visibility is unchanged",

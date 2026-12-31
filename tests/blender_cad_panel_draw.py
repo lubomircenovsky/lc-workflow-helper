@@ -177,7 +177,10 @@ try:
         assert calls[run_index][3].get('icon') == 'PLAY'
         line_index = next(i for i, c in enumerate(calls) if c[:2] == ('separator', 'LINE'))
         results_index = next(i for i, c in enumerate(calls) if c[:2] == ('label', 'Results'))
-        assert run_index < line_index < results_index, (run_index, line_index, results_index)
+        cleanup_index = next(i for i, c in enumerate(calls) if c[:2] == ('label', 'Post-Run Cleanup'))
+        finish_index = next(i for i, c in enumerate(calls) if c[:2] == ('operator', 'lcw.cad_finish_meshes'))
+        settings_index = next(i for i, c in enumerate(calls) if c[:2] == ('label', 'Run Settings'))
+        assert run_index < settings_index < cleanup_index < finish_index < line_index < results_index
         if mode == 'AUTO':
             assert label_icon(calls, 'Mesh Simplification') == {'icon': 'PREFERENCES'}
         reconstruct = next(c for c in calls if c[:2] == ('operator', 'lcw.cad_reconstruct'))
@@ -225,6 +228,22 @@ try:
         summary = next(c for c in calls if c[0] == 'label' and ' blocked | ' in c[1])
         assert {k: v for k, v in summary[3].items() if k != 'text'} == status_icon('error' if blockers else 'ok')
     print('CAD_PANEL_RESULT_SEVERITY_OK')
+
+    # The one-off open repair is offered only on the eligible failed Auto row.
+    def open_repair_buttons():
+        layout_calls = []
+        draw(layout_calls)
+        return sum(c[3].get('text') == 'Retry with Open Repair' for c in layout_calls)
+
+    failed = next(r for r in state.results if r.status == 'FAIL')
+    assert open_repair_buttons() == 0
+    failed.execution_mode, failed.component_index, failed.auto_run_dir = 'AUTO', 0, 'run'
+    assert open_repair_buttons() == 0
+    failed.open_repair_retry = True
+    assert open_repair_buttons() == 1
+    failed.files_deleted = True
+    assert open_repair_buttons() == 0
+    print('CAD_PANEL_OPEN_REPAIR_OK')
 
     calls = []
     with bpy.context.temp_override(area=area):

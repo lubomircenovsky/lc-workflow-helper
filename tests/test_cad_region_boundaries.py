@@ -72,6 +72,21 @@ class RegionBoundaryTests(unittest.TestCase):
         refine_open_interval(vertices, ambiguous, .0015)
         self.assertEqual(ambiguous['start'], 0.)
 
+    def test_stable_seeds_follow_the_exact_norm_of_every_face(self):
+        rng = np.random.default_rng(3)
+        vertices = np.concatenate((rng.normal(size=(300, 3)), rng.normal(size=(300, 3)) * 1e-4))
+        faces = [rng.choice(600, size, replace=False).tolist() for size in [3] * 400 + [4] * 20]
+        faces += [face[1:] + face[:1] for face in faces[:200]]  # Equal or nearly equal areas.
+
+        def area(face):
+            p = vertices[face]
+            return float(np.linalg.norm(np.cross(p[1:-1] - p[0], p[2:] - p[0]).sum(0)))
+
+        expected = sorted(range(len(faces)), key=lambda index: (-area(faces[index]), index))
+        regions = planar_regions(vertices, faces, face_normals(vertices, faces),
+                                 [set() for _ in faces], stable_seeds=True)
+        self.assertEqual(regions, [[index] for index in expected])
+
 
 if __name__ == '__main__':
     unittest.main()

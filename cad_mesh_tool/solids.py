@@ -140,11 +140,23 @@ def solid_partitions(faces, vertices):
     return sorted(result, key=lambda item: item['faces'][0])
 
 
+def mark_open(partitions, faces):
+    """Flag parts that stay open: without repair their worker only reports why."""
+    from .geometry import topology
+
+    for part in partitions:
+        if topology([faces[fi] for fi in part['faces']])['boundary']:
+            part['open'] = True
+
+
 def component_batches(partitions):
     """Amortize Blender startup on fragmented imports. Keep large solids independent."""
-    batches = []
+    blocked = [i for i, part in enumerate(partitions) if part.get('open')]
+    batches = [blocked[i:i + 32] for i in range(0, len(blocked), 32)]
     pending = []
     for i, part in enumerate(partitions):
+        if part.get('open'):
+            continue
         small = len(partitions) > 8 and len(part['faces']) <= 64
         if not small or len(pending) >= 32:
             if pending:
@@ -156,7 +168,7 @@ def component_batches(partitions):
             batches.append([i])
     if pending:
         batches.append(pending)
-    return batches
+    return sorted(batches)
 
 
 def component_index(snapshot):

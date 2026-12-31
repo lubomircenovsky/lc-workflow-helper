@@ -13,7 +13,7 @@ from cad_mesh_tool.detect import discover
 from cad_mesh_tool.rebuild import reconstruct
 from cad_mesh_tool.mesh_io import make_mesh, cleanup
 from cad_mesh_tool.validate import validate
-from cad_mesh_tool.dimensions import verify_mesh
+from cad_mesh_tool.dimensions import keep_wall_thickness, verify_mesh
 from cad_mesh_tool.straight_walls import cleanup_straight_walls
 from cad_mesh_tool.diagnostics import add_review_groups, vertex_maps
 from cad_mesh_tool.errors import GeometricConflict, StageRejected
@@ -176,6 +176,7 @@ def _validated_candidate_once(
             hole_deviation_regions=candidate.get('hole_deviation_regions', ()),
             locked_cycles=locked_cycles,
             cache=cache,
+            screening=profile.get('screening', False),
         )
         if not all(validation['checks'].values()):
             error = GeometricConflict('Checkpoint validation failed: ' + str(validation['checks']))
@@ -250,7 +251,7 @@ def source_intersections_report(source):
 
 def discover_features(source, profile):
     print('DISCOVER', flush=True)
-    from cad_mesh_tool.detect import discover_relative
+    from cad_mesh_tool.detect import discover_relative, mark_dense_rims
 
     detector = discover_relative if ('auto_reduction' in profile and profile.get('adaptive_detection', True)) else discover
     plan = detector(
@@ -269,7 +270,9 @@ def discover_features(source, profile):
             from cad_mesh_tool.step_profiles import use_cylinders
 
             use_cylinders(source, plan)
-        plan['auto_envelope_m'] = apply_curve_reduction(plan['features'], profile['auto_reduction'])
+        diagonal = float(np.linalg.norm(np.ptp(source['vertices'], axis=0)))
+        mark_dense_rims(source['vertices'], source['faces'], plan['features'])
+        plan['auto_envelope_m'] = apply_curve_reduction(plan['features'], profile['auto_reduction'], diagonal)
         plan_dimensions(plan['features'], profile.get('protect_bores', True),
                         profile.get('protect_walls', True))
     return plan
@@ -421,7 +424,7 @@ def main(root, state=None, prepared=None):
     def dispose(result):
         bpy.data.meshes.remove(result[1])
 
-    screening_profile = dict(profile, sample_count=min(profile['sample_count'], 750))
+    screening_profile = dict(profile, sample_count=min(profile['sample_count'], 750), screening=True)
 
     def screen_attempt(features):
         nonlocal attempts
@@ -465,6 +468,7 @@ def main(root, state=None, prepared=None):
             source, [f for f in fs if 'wall_partner' not in f and not f.get('protect_bore')],
             profile['epsilon_m']),
         preserve_curve_segmentation=preserve_curve_segmentation,
+        vertices=source['vertices'],
     )
     for item in skipped:
         if item.get('detected_not_reconstructed'):
@@ -599,6 +603,23 @@ def main(root, state=None, prepared=None):
             wall_report = report
             write(root, 'validation_straight_walls.json', checked)
         wall_report['elapsed_seconds'] = time.perf_counter() - walls_started
+
+    def stage_locks():
+        """(perimeter vertices, protected vertices) of the current final mesh."""
+        to_final = [remap[i] if i >= 0 else -1 for i in candidate['source_to_candidate']]
+        blocked = {i for p in final_perimeters for name in ('ids', 'hole') for i in p[name]}
+        blocked |= {i for p in final_perimeters for face in p.get('strips', []) for i in face}
+        frozen = {to_final[v] for cycle in locked_cycles for v in cycle if 0 <= v < len(to_final)}
+        if protection is not None:
+            frozen |= {to_final[v] for v in protection['vertices'] if 0 <= v < len(to_final)}
+        frozen.discard(-1)
+        places = {}
+        for vertex in final.vertices:
+            places.setdefault(tuple(vertex.co), []).append(vertex.index)
+        # Without one of its copies a point contact becomes a crossing.
+        blocked.update(i for ids in places.values() if len(ids) > 1 for i in ids)
+        return blocked, frozen, to_final
+
     collinear_report = dict(removed_vertices=0)
     if operations['background_cleanup']:
         # Collinear vertices on straight creases (typically plane vertices
@@ -610,13 +631,7 @@ def main(root, state=None, prepared=None):
         state['stage'] = 'collinear_cleanup_unvalidated'
         proposed = None
         collinear_started = time.perf_counter()
-        to_final = [remap[i] if i >= 0 else -1 for i in candidate['source_to_candidate']]
-        blocked = {i for p in final_perimeters for name in ('ids', 'hole') for i in p[name]}
-        blocked |= {i for p in final_perimeters for face in p.get('strips', []) for i in face}
-        frozen = {to_final[v] for cycle in locked_cycles for v in cycle if 0 <= v < len(to_final)}
-        if protection is not None:
-            frozen |= {to_final[v] for v in protection['vertices'] if 0 <= v < len(to_final)}
-        frozen.discard(-1)
+        blocked, frozen, _ = stage_locks()
         try:
             proposed, report = remove_collinear_vertices(final, blocked, frozen)
             if report['removed_vertices']:
@@ -640,11 +655,85 @@ def main(root, state=None, prepared=None):
                 bpy.data.meshes.remove(proposed)
             collinear_report = {key: value for key, value in report.items() if key != 'vertex_map'}
         collinear_report['elapsed_seconds'] = time.perf_counter() - collinear_started
+    from cad_mesh_tool.collapse import MAX_DEVIATION_RATIO, collapse_mesh, thin_mesh_rows, wanted
+
+    def optional_reduction(name, key, shares, reduce, accept=None):
+        """Try ``reduce(share, locked, to_final)`` until one outcome passes the complete validation.
+
+        Optional like the collinear cleanup: a rejection keeps the previous
+        validated result and does not make the result REVIEW.
+        """
+        nonlocal final, remap, validation_final, final_perimeters
+        outcome, rejections = dict(removed_vertices=0), []
+        if protection is not None or not wanted(profile, validation['before']['t'], validation_final['after']['t']):
+            return outcome
+        state['stage'] = key + '_unvalidated'
+        started = time.perf_counter()
+        blocked, frozen, to_final = stage_locks()
+        locked_vertices = blocked | frozen | {
+            to_final[v] for f in discovery['features'] for v in f['vertices'] if 0 <= v < len(to_final)}
+        # The reconstruction may already have used part of the tolerance, so
+        # validation can still refuse; then one much smaller step is tried.
+        for share in shares:
+            proposed = None
+            try:
+                proposed, report = reduce(share, locked_vertices, to_final)
+                if proposed is not None:
+                    next_remap = [report['vertex_map'][i] if i >= 0 else -1 for i in remap]
+                    checked, perimeters = validate_stage(proposed, next_remap, name)
+                    if checked['after']['t'] >= validation_final['after']['t']:
+                        raise StageRejected(f'{name} did not reduce triangles')
+                    if len(checked['sharp_edge_errors']) > len(validation_final['sharp_edge_errors']):
+                        raise StageRejected(f'{name} changed authored sharp edges')
+                    if accept is not None:
+                        accept(name, proposed, checked)
+            except ValueError as error:
+                if not (is_geometric_conflict(error) or isinstance(error, StageRejected)):
+                    raise
+                if proposed is not None:
+                    bpy.data.meshes.remove(proposed)
+                rejections.append(str(error))
+                continue
+            outcome = {field: value for field, value in report.items() if field != 'vertex_map'}
+            if proposed is not None:
+                outcome['triangles_removed'] = validation_final['after']['t'] - checked['after']['t']
+                bpy.data.meshes.remove(final)
+                final = proposed
+                remap = next_remap
+                validation_final = checked
+                final_perimeters = perimeters
+                write(root, f'validation_{key}.json', checked)
+            break
+        return dict(outcome, rejected_stages=rejections, elapsed_seconds=time.perf_counter() - started)
+
+    def thin_rows(share, locked_vertices, to_final):
+        from cad_mesh_tool.auto_policy import angular_step
+        from cad_mesh_tool.rings import feature_axes
+
+        authored = [(to_final[a], to_final[b]) for a, b in original_source.get('sharp_edges') or ()]
+        return thin_mesh_rows(final, locked_vertices, feature_axes(discovery['features'], origin),
+                              angular_step(profile['auto_reduction']), share * profile['epsilon_m'], authored)
+
+    def surface(mesh):
+        mesh.calc_loop_triangles()
+        return np.array([v.co[:] for v in mesh.vertices]) + origin, [list(t.vertices) for t in mesh.loop_triangles]
+
+    def keep_walls(name, proposed, checked):
+        # One reach for both meshes, so the same rays are compared.
+        reach = 1.1 * max(d['max_mm'] for c in (validation_final, checked) for d in c['distance'].values()) / 1000
+        keep_wall_thickness(name, profile, original_source, surface(final), surface(proposed), origin, reach)
+
+    rows_report = optional_reduction('Ring thinning', 'rows', (.8, .4), thin_rows, keep_walls)
+    diagonal = float(np.linalg.norm(np.ptp(np.asarray(original_source['vertices']), axis=0)))
+    budget = min(profile['epsilon_m'], MAX_DEVIATION_RATIO * diagonal)
+    collapse_report = optional_reduction(
+        'Vertex collapse', 'collapse', (.5, .125),
+        lambda share, locked_vertices, _: collapse_mesh(final, locked_vertices, share * budget))
     # An independent subset is already a new result relative to its parent.
     # Keep clean partitioned solids even when no contour needed reconstruction.
     separated_solid = profile.get('component_index') is not None and bool(source.get('source_face_ids'))
     if (not separated_solid and not original_source.get('exact_seams')
-            and not changed_from_source(original_source, final, origin)):
+            and not profile.get('source_repair_report') and not changed_from_source(original_source, final, origin)):
         raise ValueError('No selected operation produced a validated geometry change')
     state.update(mesh=final, candidate_to_final=remap, stage='final_validated')
     protected_marked = {}
@@ -665,10 +754,27 @@ def main(root, state=None, prepared=None):
     write(root, 'validation_final.json', validation_final)
     write(root, 'cleanup.json', cleanup_report)
     write(root, 'collinear.json', collinear_report)
+    write(root, 'rows.json', rows_report)
+    write(root, 'collapse.json', collapse_report)
     maps = vertex_maps(candidate, remap)
     if 'source_vertex_groups' in source:
         maps['source_vertex_groups'] = source['source_vertex_groups']
     write(root, 'vertex_map.json', maps)
+    from cad_mesh_tool.quality import describe as describe_quality, safe_measure
+
+    final.calc_loop_triangles()
+    quality = safe_measure(
+        original_source,
+        np.array([v.co[:] for v in final.vertices]) + origin,
+        [list(p.vertices) for p in final.polygons],
+        [list(t.vertices) for t in final.loop_triangles],
+        origin,
+        discovery['features'],
+        [remap[i] if i >= 0 else -1 for i in candidate['source_to_candidate']],
+        final_perimeters,
+        validation_final,
+    )
+    write(root, 'quality.json', quality)
     scale = profile['unit_scale']
     objects = []
     result_matrix_world = Matrix.Translation(origin / scale) @ Matrix.Scale(1 / scale, 4)
@@ -712,6 +818,22 @@ def main(root, state=None, prepared=None):
         stage_fallbacks.append(
             dict(stage='Source repair', reason='Source was repaired before reconstruction',
                  message=describe(profile['source_repair_report']), notice=True)
+        )
+    original_distance = None
+    if profile.get('original_path'):
+        from cad_mesh_tool.self_union import compare_final, describe_final
+
+        # validation_final compares with the repaired copy; this is the user's own solid.
+        limit = profile['source_repair_report']['deviation_limit_m'] + max(
+            [profile['epsilon_m']] + [r['hole_deviation_m'] for r in candidate.get('hole_deviation_regions', ())])
+        final.calc_loop_triangles()
+        original_distance = compare_final(
+            json.loads(Path(profile['original_path']).read_text(encoding='utf-8')),
+            np.array([v.co[:] for v in final.vertices]) + origin,
+            [list(t.vertices) for t in final.loop_triangles], limit)
+        stage_fallbacks.append(
+            dict(stage='Source repair', reason='Distance to the unrepaired source',
+                 message=describe_final(original_distance), notice=True)
         )
     partial = bool(protection or review_skips or stage_fallbacks)
     skipped_ids = {item['feature'] for item in skipped}
@@ -757,6 +879,8 @@ def main(root, state=None, prepared=None):
         perimeter_clearances_mm=[p['clearance_m'] * 1000 for p in final_perimeters
                                  if p.get('clearance_m') is not None],
         perimeter_clearances_reduced=sum('requested_clearance_m' in p for p in final_perimeters),
+        perimeter_clearances_local=sum('requested_clearance_m' in p and bool(p.get('local'))
+                                       for p in final_perimeters),
         perimeter_direct_joins=direct_joins,
         perimeter_skipped=len(circular_skips) if operations['perimeter_loops'] else 0,
         perimeter_not_attempted=(
@@ -774,17 +898,24 @@ def main(root, state=None, prepared=None):
         ngons_after=sum(len(face.vertices) > 4 for face in final.polygons),
         locally_triangulated_ngons=cleanup_report.get('locally_triangulated_ngons', 0),
         collinear_vertices_removed=collinear_report.get('removed_vertices', 0),
+        ring_triangles_removed=rows_report.get('triangles_removed', 0),
+        collapse_triangles_removed=collapse_report.get('triangles_removed', 0),
     )
     manifest = dict(
         geometry_status='PASS',
         coverage_status='REQUIRES_REVIEW',
         partial=partial,
         source_repair=source_repair,
+        original_distance=original_distance,
         exact_seams=source.get('exact_seams'),
         actual_feature_segments=candidate.get('actual_feature_segments', []),
         shared_profiles=candidate.get('shared_profiles', []),
         dimension_checks=validation_final.get('dimension_checks', []),
         sampled_max_mm=max(v['max_mm'] for v in validation_final['distance'].values()),
+        quality=quality['metrics'],
+        quality_issue_count=quality['issue_count'],
+        clearance_shortfalls=quality['clearance_shortfalls'],
+        contour_kinds=dict(Counter(p['contour']['kind'] for p in final_perimeters if p.get('contour'))),
         supported_features=sorted({p['feature_id'] for p in final_perimeters
                                    if p.get('ids') and p.get('feature_id') is not None}),
         revolved=candidate.get('revolved'),
@@ -847,6 +978,8 @@ def main(root, state=None, prepared=None):
             attempts=attempt_timings,
             background_cleanup_seconds=cleanup_report.get('elapsed_seconds', 0),
             straight_walls_seconds=wall_report.get('elapsed_seconds', 0),
+            rows_seconds=rows_report.get('elapsed_seconds', 0),
+            collapse_seconds=collapse_report.get('elapsed_seconds', 0),
         ),
         source_hash=profile['source_hash'],
         code_hash=profile['code_hash'],
@@ -899,6 +1032,12 @@ def main(root, state=None, prepared=None):
         f"Planar cleanup: {operation_results['planar_edges_removed']} internal edges removed; "
         f"ngons {operation_results['ngons_before']} -> {operation_results['ngons_after']}; "
         f"{operation_results['collinear_vertices_removed']} collinear crease vertices removed.",
+        *([f"Round fillets: {rows_report['removed_rings']} vertex rings, "
+           f"{operation_results['ring_triangles_removed']} triangles removed."]
+          if operation_results['ring_triangles_removed'] else []),
+        *(f'Round fillets, refused attempt: {reason}.' for reason in rows_report.get('rejected_stages', ())),
+        *([f"Unrecognised curved surface: {operation_results['collapse_triangles_removed']} triangles removed."]
+          if operation_results['collapse_triangles_removed'] else []),
         f"Triangles: {manifest['before']['t']} -> {manifest['final']['t']}.",
         f"Validated reconstruction attempts: {recovery_attempts}.",
         '',
@@ -938,6 +1077,11 @@ def main(root, state=None, prepared=None):
             f"Auto reduced the support clearance for {len(reduced)} hole(s) where the requested "
             f"{reduced[0]['requested_clearance_m']*1000:.2f} mm did not fit; all placement and quality checks applied."
         )
+        for row in quality['clearance_shortfalls']:
+            if row['local']:
+                lines.append(f"- Loop at feature {row['feature']}: minimum {row['minimum_mm']:.2f} mm; sides "
+                             + ' / '.join(f'{x:.2f}' for x in row['sides_mm'])
+                             + ' mm (only the obstructed sides are shortened).')
     compound = [p['clearance_m'] * 1000 for p in final_perimeters
                 if p['kind'] == 'compound' and p.get('clearance_m') is not None]
     if compound:
@@ -946,6 +1090,7 @@ def main(root, state=None, prepared=None):
     if manifest['circular_perimeter_clearances_mm']:
         used = manifest['circular_perimeter_clearances_mm']
         lines.append(f"Selected circular perimeter clearance (nominal): {min(used):.2f}-{max(used):.2f} mm.")
+    lines.append('Diagnostics (information only, ~ = approximation): ' + describe_quality(quality['metrics']) + '.')
     if lost_sharp_edges:
         lines.append(
             f"Shading note: {len(lost_sharp_edges)} authored sharp edge(s) were removed; "
